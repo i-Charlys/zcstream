@@ -114,21 +114,41 @@ taps), in integers on both sides so encoder and decoder stay bit-exact on any
 GPU. Bilinear interpolation was tried first: its blur builds up frame after
 frame through the closed loop, and cost 1 to 2 dB against the 4-tap filter.
 The motion search (`CSTileMV` + `CSMvSmooth`) refines its whole-pel winner to
-the half pel, then the quarter pel, and `CSSubTileMV` (`gpu_pipeline_zcvid_set_mv16`,
+the half pel, then the quarter pel, and `CSSubTileMV v2` (`gpu_pipeline_zcvid_set_mv16`,
 enabled by default and negotiated via `ZCEC` bit `4`) optionally splits `32×32`
-tiles into `16×16` quadrants using an RDO closed-loop SAD merge-MV gate over
-`(m0, 0, L, R, U, D, ±1 qpel)`.
+tiles into `16×16` quadrants using a 2-stage RDO closed-loop merge-MV search:
+Stage 1 scores spatial `(m0, 0, L, R, U, D)` + half-pel bridge, and Stage 2
+refines `±1` qpel across the 8-neighbor diamond (`QOFF[0..7]`). Both encoder
+(`CSIntraT`) and decoder (`CSITrans` / `CSITransHarm` + `zcvid_gpu_cpu_dec.h`)
+write column `IDCT8` outputs directly to `g_cur_yuvd` without `groupshared int`
+(`gs_dec8`/`gs_dct8`) SRAM round-trips, eliminating hardware-induced `+4`
+drift (`0` GPU mismatch, `0` CPU/GPU bit-exact mismatch, and `PrevShifted` qpel
+indexing fix). On cuts and keyframes, GPU-autonomous **Cut-Only `ZCRB`**
+(`pred = 6`, `gpu_pipeline_zcvid_set_zcrb`, enabled by default and negotiated
+via `ZCEC` bit `5`) runs 2-pass Red-Black 4-directional harmonic intra via
+`CSTqPassBInit` + `CSITransHarm` (`-15.4%` cut bytes on `CINEMA f60`), while
+inter frames bypass Pass B (`gs_skip_pass`) at `0.00 ms` / `0 dB` overhead.
+Rate control also tracks consecutive over-budget frames (`zcvid_rc_over_streak`)
+to tighten `zcvid_tq_qp` instead of camping at the `1.25×` slack ceiling.
 
 Measured on NVIDIA TITAN RTX (`1920×1080 @ 120 Hz`, `25 Mbps` target, `180 frames`,
-`PACK=1 EC=1 QPEL=1 TQ=1 TQI=1 CPUDEC=1`, `0` GPU mismatch, `0` `zcvid_gpu_cpu_dec`
-bit-exact mismatch):
+`PACK=1 EC=1 QPEL=1 TQ=1 TQI=1 MV16=1` with `ZCRB=1`; clean latency timing with
+`CPUDEC=0` and bit-exact verification with `CPUDEC=1 FUZZ=1`, `0` GPU mismatch,
+`0` `zcvid_gpu_cpu_dec` bit-exact mismatch, `4,520` fuzzed decodes with `0` errors):
 
-| Scene (`1920×1080`) | `Zcvid 32×32` (`MV16=0`) | `Zcvid 16×16 Merge-MV` (`MV16=1`) | Delta (`MV16=1` vs `MV16=0`) | `NVENC` Ref |
+| Scene (`1920×1080`) | `Zcvid` (`MV16=1`, Cut-Only `ZCRB`) | Bitrate & Frames | Clean Latency *(avg enc / dec)* | `NVENC` Ref *(MFT NV12 BT.601)* |
 | :--- | :--- | :--- | :--- | :--- |
-| **`MULTI=1`** *(pan BG + UI card + HUD + sprites)* | `46.26 dB` *(min 45.80)* at `27.5 Mbps` | **`49.20 dB`** *(min 48.47)* at **`26.3 Mbps`** | **`+2.94 dB` / `-1.2 Mbps`** *(1.89 ms enc, 0.12 ms dec)* | `30.26 dB` *(21.2 Mbps, 2.36 ms)* |
-| **`FPAN=2.5,1.25`** *(bicubic fractional pan)* | `39.36 dB` *(min 38.65)* at `31.0 Mbps` | **`39.59 dB`** *(min 38.86)* at **`30.3 Mbps`** | **`+0.23 dB` / `-0.7 Mbps`** *(2.57 ms enc, 0.22 ms dec)* | `31.40 dB` *(24.5 Mbps, 2.96 ms)* |
-| **`ZOOM=2`** *(optical zoom)* | `39.59 dB` *(min 39.21)* at `31.4 Mbps` | **`39.66 dB`** *(min 39.15)* at **`31.1 Mbps`** | **`+0.07 dB` / `-0.3 Mbps`** *(2.74 ms enc, 0.25 ms dec)* | `31.57 dB` *(22.4 Mbps, 2.90 ms)* |
-| **`CINEMA=1`** *(hard scene cuts + fade + zoom)* | `43.12 dB` *(min 38.50)* at `27.7 Mbps` | **`43.13 dB`** *(min 38.62)* at `27.7 Mbps` | **`+0.01 dB` (+0.12 min) / `0.0 Mbps`** *(2.02 ms enc, 0.18 ms dec)* | `29.60 dB` *(20.9 Mbps, 2.98 ms)* |
+| **`MULTI=1`** *(pan BG + UI card + HUD + sprites)* | **`48.70 dB`** *(min 48.18)* | `26.8 Mbps` (`27.9 kB/fr`, `ec 164/180`) | **`1.84 ms`** enc / `0.15 ms` dec | `30.26 dB` *(21.2 Mbps, 2.46 / 0.15 ms)* |
+| **`FPAN=2.5,1.25`** *(bicubic fractional pan)* | **`40.11 dB`** *(min 39.15)* | `28.3 Mbps` (`29.4 kB/fr`, `ec 170/180`) | **`2.69 ms`** enc / `0.17 ms` dec | `31.40 dB` *(24.5 Mbps, 3.10 / 0.17 ms)* |
+| **`ZOOM=2`** *(optical zoom)* | **`42.02 dB`** *(min 41.61)* | `29.3 Mbps` (`30.6 kB/fr`, `ec 170/180`) | **`2.76 ms`** enc / `0.19 ms` dec | `31.57 dB` *(22.4 Mbps, 3.08 / 0.18 ms)* |
+| **`CINEMA=1`** *(hard cuts + fade + zoom)* | **`43.15 dB`** *(min 38.69)* | `26.3 Mbps` (`27.4 kB/fr`, `ec 180/180`, `f60=113.6 kB`) | **`2.20 ms`** enc / `0.17 ms` dec | `29.60 dB` *(min 27.22, 20.9 Mbps, 3.12 / 0.15 ms)* |
+
+> **Rejected trade-offs:** Always-on inter `ZCRB` (`-0.35 dB` on `FPAN` and `+0.44 ms`
+> inter dispatch overhead due to the `52%/48%` Red/Black split), tighter Stage-2
+> qpel penalties (`-1.2` to `-1.6 dB` on `FPAN`/`ZOOM`), and `8×8` MV splitting
+> (`32,640` MVs ≈ `5 Mbps` bitrate overhead at a `25 Mbps` target) were measured
+> and rejected. Note also that the `NVENC` comparator uses the repo's MFT/VP NV12
+> 4:2:0 BT.601 conversion path while `Zcvid` stays full-chroma 4:4:4.
 
 Blocks that need intra (disocclusion) can be coded with the 4x4 integer
 transform of H.264 instead of raw samples (`gpu_pipeline_zcvid_set_transform`,
@@ -231,7 +251,7 @@ frame on camera motion, fewer delta records being left to unpack. When saturated
 target instead of 25 % above it.
 
 `zcrudp_stream` enables them only when the receiver lists them in its `ZCEC`
-notice (bit 0: quarter pel, bit 1: transform blocks, bit 2: CABAC v3, bit 3: 8x8 DCT8 v4, bit 4: 16x16 merge-MV). Start
+notice (bit 0: quarter pel, bit 1: transform blocks, bit 2: CABAC v3, bit 3: 8x8 DCT8 v4, bit 4: 16x16 merge-MV, bit 5: Cut-Only ZCRB `pred=6`). Start
 the receiver first: it compiles its shaders for a few seconds before it listens. Streams that use them
 are marked (a byte after the vectors, a header flag for the 9th record class),
 so the plain layouts stay readable by older decoders.
@@ -336,11 +356,11 @@ it used to address pixels and wrapped past 4.19 Mpx (11.0 dB at 4K).
 picture through the encoder and decoder without the network: whole-pixel and
 sub-pixel pans, zoom, PSNR, bitrate, timings, reference mismatch and decoder
 fuzzing. Its header lists the options; the codec settings `zcrudp_stream`
-uses are `PACK=1 EC=1 QPEL=1 TQ=1 TQI=1`:
+uses by default are `PACK=1 EC=1 QPEL=1 TQ=1 TQI=1 MV16=1 ZCRB=1`:
 
 ```powershell
-$env:PACK=1; $env:EC=1; $env:QPEL=1; $env:TQ=1; $env:TQI=1; $env:FPAN="2.5,1.25"
-.\build\zcvid_motion_bench.exe - 0 0 25    # generated picture, 25 Mbps
+$env:PACK=1; $env:EC=1; $env:QPEL=1; $env:TQ=1; $env:TQI=1; $env:MV16=1; $env:ZCRB=1; $env:FPAN="2.5,1.25"
+.\build\zcvid_motion_bench.exe - 2 1 25 180   # generated picture, 25 Mbps, 180 frames
 ```
 
 The zcvid bench's simulated losses have no resync: a slice lost beyond

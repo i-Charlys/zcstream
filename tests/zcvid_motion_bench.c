@@ -231,6 +231,7 @@ int main(int argc, char **argv) {
     if (getenv("DCT8")) gpu_pipeline_zcvid_set_dct8(gpu, env_flag("DCT8", true));
     if (getenv("QPEL")) gpu_pipeline_zcvid_set_qpel(gpu, env_flag("QPEL", true));
     if (getenv("MV16")) gpu_pipeline_zcvid_set_mv16(gpu, env_flag("MV16", true));
+    if (getenv("ZCRB")) gpu_pipeline_zcvid_set_zcrb(gpu, env_flag("ZCRB", true));
     if (getenv("DITHER")) gpu_pipeline_zcvid_set_dither(gpu, env_flag("DITHER", true));
     if (getenv("ECLIMIT")) gpu_pipeline_zcvid_set_entropy_limit(gpu, (uint32_t)atoi(getenv("ECLIMIT")));
     if (getenv("ECTHREADS")) gpu->zcvid_ec_threads = (uint32_t)atoi(getenv("ECTHREADS"));
@@ -514,9 +515,7 @@ int main(int argc, char **argv) {
           const uint32_t *gref = (const uint32_t *)cm.pData;
           size_t npx = (size_t)W * (size_t)H;
           uint64_t diff = 0;
-          for (size_t i = 0; i < npx; ++i) {
-            if (gref[i] != cpu_dec.prev_yuvd[i]) diff++;
-          }
+          for (size_t i = 0; i < npx; ++i) diff += (gref[i] != cpu_dec.prev_yuvd[i]);
           cpu_mm_total += diff;
           ID3D11DeviceContext_Unmap(gpu->ctx, (ID3D11Resource *)cpu_cmp_stg, 0);
         }

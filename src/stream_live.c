@@ -474,6 +474,7 @@ static void sender_poll_ctrl(sender_ctrl_t *c) {
         gpu_pipeline_zcvid_set_transform_inter(c->gpu, (caps & 2U) != 0U);
         gpu_pipeline_zcvid_set_dct8(c->gpu, (caps & 8U) != 0U);
         gpu_pipeline_zcvid_set_mv16(c->gpu, (caps & 16U) != 0U);
+        gpu_pipeline_zcvid_set_zcrb(c->gpu, (caps & 32U) != 0U);
         /* Legacy receivers with bit 1 (transform) but without bit 2 (CABAC v3/v4)
          * still decode plain-packed class 8 cleanly when entropy coding is off. */
         bool allow_ec = ((caps & 2U) == 0U) || ((caps & 4U) != 0U);
@@ -716,7 +717,7 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
   /* Unified Zcvid defaults: EC, quarter-pel MVs, 4x4/8x8 DCT8 transform RDO are
    * active from frame 0; a legacy peer announcing fewer ZCEC caps downgrades cleanly. */
   ctl.peer_reads_ec = (codec == CODEC_ZCVID);
-  ctl.peer_caps = (codec == CODEC_ZCVID) ? (1U | 2U | 4U | 8U | 16U) : 0U;
+  ctl.peer_caps = (codec == CODEC_ZCVID) ? (1U | 2U | 4U | 8U | 16U | 32U) : 0U;
   /* Parity only once losses show up (see sender_note_loss). */
   ctl.fec_cfg = tx->fec_shards;
   tx->fec_shards = 0U;
@@ -1265,7 +1266,7 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
         if (last_caps_us == 0 || now_ctl - last_caps_us >= 1000000ULL) {
           uint8_t caps[12];
           uint32_t budget = gpu_pipeline_zcvid_entropy_budget(gpu);
-          uint32_t features = 1U | 2U | 4U | 8U | 16U; /* quarter-pel, transform, CABAC v3, DCT8 v4, mv16 */
+          uint32_t features = 1U | 2U | 4U | 8U | 16U | 32U; /* qpel, transform, CABAC v3, DCT8 v4, mv16, zcrb */
           memcpy(caps, "ZCEC", 4);
           memcpy(caps + 4, &budget, 4);
           memcpy(caps + 8, &features, 4);

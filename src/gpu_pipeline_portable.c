@@ -413,6 +413,7 @@ typedef struct {
   zcrudp_rc_prob_t dct8_hf_has_ac[2];
   zcrudp_rc_prob_t dct8_hf_last_k[2][14];
   zcrudp_rc_prob_t dct8_hf_sig[2][15];
+  zcrudp_rc_prob_t dct8_harm_intra;
 } zcvid_tq_model_t;
 
 typedef struct {
@@ -489,6 +490,7 @@ static void zcvid_tq_model_reset(zcvid_tq_model_t *m) {
         for (int c = 0; c < 14; ++c) zcrudp_rc_prob_init(&t->dct8_hf_last_k[i][c], 16384U);
         for (int k = 0; k < 15; ++k) zcrudp_rc_prob_init(&t->dct8_hf_sig[i][k], (k < 4) ? 16000U : 22000U);
       }
+      zcrudp_rc_prob_init(&t->dct8_harm_intra, 16384U);
       atomic_store_explicit(&g_tq_model_tpl_state, 2, memory_order_release);
     } else {
       while (atomic_load_explicit(&g_tq_model_tpl_state, memory_order_acquire) != 2) {
@@ -659,9 +661,12 @@ static inline bool zcvid_tq_put_dct8_sb(zcrudp_rc_enc_t *rc,
                                         zcvid_tq_state_t *st,
                                         const uint64_t *keys,
                                         uint32_t i, uint32_t se,
-                                        uint32_t sb_lo) {
+                                        uint32_t sb_lo,
+                                        uint32_t sbx, uint32_t sby,
+                                        bool tq_zcrb) {
   uint32_t pred = ((uint32_t)keys[i] >> 24) & 0xFFU;
-  if (pred != 4U && pred != 5U) return false;
+  bool black_sb = (((sbx + sby) & 1U) == 1U);
+  if (pred != 4U && pred != 5U && !(tq_zcrb && black_sb && pred == 6U)) return false;
   uint32_t is_inter = pred & 1U;
 
   int16_t lv[3][4][16];
@@ -701,6 +706,9 @@ static inline bool zcvid_tq_put_dct8_sb(zcrudp_rc_enc_t *rc,
 
   zcrudp_rc_enc_t lrc = *rc;
   zcrudp_rc_enc_bit(&lrc, &m->pred[1], is_inter);
+  if (tq_zcrb && is_inter == 0U && black_sb) {
+    zcrudp_rc_enc_bit(&lrc, &m->dct8_harm_intra, (pred == 6U) ? 1U : 0U);
+  }
   uint32_t py = pmask & 1U;
   uint32_t pb = (pmask >> 1) & 1U;
   uint32_t pr = (pmask >> 2) & 1U;
@@ -742,7 +750,7 @@ static inline bool zcvid_tq_put_dct8_sb(zcrudp_rc_enc_t *rc,
       if ((b1 | b2) != 0U) zcrudp_rc_enc_bit(&lrc, &m->dct8_csbf[chroma][3], b3);
     }
 
-    if (is_inter == 0U && ((sig[pl][0] & 1U) == 0U)) {
+    if (pred == 4U && ((sig[pl][0] & 1U) == 0U)) {
       st->prev_dct8_dc[pl] = 0;
       st->prev_dct8_qp[pl] = qp;
     }
@@ -804,9 +812,11 @@ static inline bool zcvid_tq_put_dct8_sb(zcrudp_rc_enc_t *rc,
         int32_t val = lv[pl][q][k];
         uint32_t egk_max = 11U;
         if (q == 0U && k == 0U && is_inter == 0U) {
-          int32_t pred_dc = (qp == st->prev_dct8_qp[pl]) ? st->prev_dct8_dc[pl] : 0;
-          st->prev_dct8_dc[pl] = val;
-          st->prev_dct8_qp[pl] = qp;
+          int32_t pred_dc = (pred == 4U && qp == st->prev_dct8_qp[pl]) ? st->prev_dct8_dc[pl] : 0;
+          if (pred == 4U) {
+            st->prev_dct8_dc[pl] = val;
+            st->prev_dct8_qp[pl] = qp;
+          }
           val -= pred_dc;
           uint32_t nz = (val != 0) ? 1U : 0U;
           zcrudp_rc_enc_bit(&lrc, &m->intra_dc_nz[chroma], nz);
@@ -839,7 +849,7 @@ static inline bool zcvid_tq_put_dct8_sb(zcrudp_rc_enc_t *rc,
 
 static bool zcvid_tq_put(zcrudp_rc_enc_t *rc, zcrudp_tec_model_t *tm,
                         const uint64_t *keys, uint32_t num, uint32_t bw, uint32_t bh,
-                        bool tq_v4) {
+                        bool tq_v4, bool tq_zcrb) {
   zcvid_tq_model_t m;
   zcvid_tq_model_reset(&m);
   zcvid_tq_state_t st;
@@ -868,7 +878,7 @@ static bool zcvid_tq_put(zcrudp_rc_enc_t *rc, zcrudp_tec_model_t *tm,
     uint32_t pred0 = ((uint32_t)keys[i] >> 24) & 0xFFU;
     uint32_t is_8x8 = 0U;
     if (tq_v4) {
-      if (pred0 == 4U || pred0 == 5U) is_8x8 = 1U;
+      if (pred0 == 4U || pred0 == 5U || (tq_zcrb && pred0 == 6U)) is_8x8 = 1U;
       else if (pred0 > 1U) return false;
     } else {
       if (pred0 > 3U) return false;
@@ -878,7 +888,9 @@ static bool zcvid_tq_put(zcrudp_rc_enc_t *rc, zcrudp_tec_model_t *tm,
 
     if (is_8x8) {
       if (tq_v4) {
-        if (!zcvid_tq_put_dct8_sb(rc, &m, &st, keys, i, se, sb_lo)) return false;
+        uint32_t sby = sb / sbw;
+        uint32_t sbx = sb - sby * sbw;
+        if (!zcvid_tq_put_dct8_sb(rc, &m, &st, keys, i, se, sb_lo, sbx, sby, tq_zcrb)) return false;
       } else {
         uint32_t q0_last = ((uint32_t)(keys[se - 1U] >> 32) & 0x0FFFFFFFU) - sb_lo;
         if (q0_last >= 48U) return false;
@@ -1042,7 +1054,8 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t *rc,
                                         uint32_t bw, uint32_t bh,
                                         uint32_t count,
                                         uint32_t *got_io,
-                                        uint32_t *out) {
+                                        uint32_t *out,
+                                        bool tq_zcrb) {
   uint32_t bx0 = sbx * 2U;
   uint32_t by0 = sby * 2U;
   if (bx0 + 1U >= bw || by0 + 1U >= bh) return false;
@@ -1050,6 +1063,9 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t *rc,
   zcrudp_rc_dec_t lrc = *rc;
   uint32_t is_inter = zcrudp_rc_dec_bit(&lrc, &m->pred[1]);
   uint32_t pred = 4U | is_inter;
+  if (tq_zcrb && is_inter == 0U && (((sbx + sby) & 1U) == 1U)) {
+    if (zcrudp_rc_dec_bit(&lrc, &m->dct8_harm_intra) != 0U) pred = 6U;
+  }
   uint32_t py = zcrudp_rc_dec_bit(&lrc, &m->present[0]);
   uint32_t pb = zcrudp_rc_dec_bit(&lrc, &m->present[1]);
   uint32_t pr = ((py | pb) != 0U) ? zcrudp_rc_dec_bit(&lrc, &m->present[2U + pb]) : 1U;
@@ -1089,7 +1105,7 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t *rc,
       cm = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
     }
 
-    if (is_inter == 0U && (cm & 1U) == 0U) {
+    if (pred == 4U && (cm & 1U) == 0U) {
       st->prev_dct8_dc[pl] = 0;
       st->prev_dct8_qp[pl] = qp;
     }
@@ -1135,7 +1151,7 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t *rc,
       }
       if (zcvid_popcount32(sig_mask) > count - got) { *rc = lrc; return false; }
 
-      if (q == 0U && is_inter == 0U && (sig_mask & 1U) == 0U) {
+      if (q == 0U && pred == 4U && (sig_mask & 1U) == 0U) {
         st->prev_dct8_dc[pl] = 0;
         st->prev_dct8_qp[pl] = qp;
       }
@@ -1147,7 +1163,7 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t *rc,
         sm &= sm - 1U;
         int32_t level = 0;
         if (q == 0U && k == 0U && is_inter == 0U) {
-          int32_t pred_dc = (qp == st->prev_dct8_qp[pl]) ? st->prev_dct8_dc[pl] : 0;
+          int32_t pred_dc = (pred == 4U && qp == st->prev_dct8_qp[pl]) ? st->prev_dct8_dc[pl] : 0;
           int32_t val = 0;
           if (zcrudp_rc_dec_bit(&lrc, &m->intra_dc_nz[chroma]) != 0U) {
             uint32_t neg = zcrudp_rc_dec_bit(&lrc, &m->dc_sign[0][chroma]);
@@ -1163,8 +1179,10 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t *rc,
           }
           level = pred_dc + val;
           if (level < -2047 || level > 2047) { *rc = lrc; return false; }
-          st->prev_dct8_dc[pl] = level;
-          st->prev_dct8_qp[pl] = qp;
+          if (pred == 4U) {
+            st->prev_dct8_dc[pl] = level;
+            st->prev_dct8_qp[pl] = qp;
+          }
         } else {
           uint32_t neg = (q == 0U && k == 0U)
                              ? zcrudp_rc_dec_bit(&lrc, &m->dc_sign[is_inter][chroma])
@@ -1193,7 +1211,7 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t *rc,
 
 static bool zcvid_tq_get(zcrudp_rc_dec_t *rc, zcrudp_tec_model_t *tm,
                         uint32_t count, uint32_t *out, uint32_t bw, uint32_t bh,
-                        bool tq_v4) {
+                        bool tq_v4, bool tq_zcrb) {
   zcvid_tq_model_t m;
   zcvid_tq_model_reset(&m);
   zcvid_tq_state_t st;
@@ -1239,7 +1257,7 @@ static bool zcvid_tq_get(zcrudp_rc_dec_t *rc, zcrudp_tec_model_t *tm,
     uint32_t is_8x8 = zcrudp_rc_dec_bit(&lrc, &m.is_8x8);
     if (is_8x8) {
       if (tq_v4) {
-        if (!zcvid_tq_get_dct8_sb(&lrc, &m, &st, sbx, sby, bw, bh, count, &got, out)) {
+        if (!zcvid_tq_get_dct8_sb(&lrc, &m, &st, sbx, sby, bw, bh, count, &got, out, tq_zcrb)) {
           *rc = lrc;
           return false;
         }
@@ -1781,7 +1799,7 @@ static uint32_t port_unpack_records(const uint8_t *in, size_t in_len, uint32_t *
 static size_t port_ec_put_chunk(gpu_pipeline_t *p,
                                 const uint32_t *rec,
                                 const uint64_t *keys, uint32_t num, uint32_t ncls,
-                                bool tq_v4, uint8_t *out, size_t out_cap) {
+                                bool tq_v4, bool tq_zcrb, uint8_t *out, size_t out_cap) {
   zcrudp_tec_model_t *tm = &p->enc_tec_model;
   const uint32_t num_px = p->width * p->height;
   uint32_t counts[ZCVID_CLASSES_MAX] = {0};
@@ -1799,7 +1817,7 @@ static size_t port_ec_put_chunk(gpu_pipeline_t *p,
       zcrudp_tec_model_reset(tm, zcvid_ec_delta_stride(p->width, cls), 1U);
     } else if (cls == 8U) {
       zcrudp_tec_run_reset(tm);
-      if (!zcvid_tq_put(&rc, tm, keys + i, counts[cls], p->bw, p->bh, tq_v4)) return 0U;
+      if (!zcvid_tq_put(&rc, tm, keys + i, counts[cls], p->bw, p->bh, tq_v4, tq_zcrb)) return 0U;
       i += counts[cls];
       continue;
     } else {
@@ -1874,7 +1892,7 @@ static size_t port_ec_put_chunk(gpu_pipeline_t *p,
 static uint32_t port_ec_get_chunk(gpu_pipeline_t *p,
                                   const uint8_t *in, size_t in_len,
                                   uint32_t *out, uint32_t max_words,
-                                  uint32_t ncls, bool tq_v4, bool *out_has_tq) {
+                                  uint32_t ncls, bool tq_v4, bool tq_zcrb, bool *out_has_tq) {
   zcrudp_tec_model_t *tm = &p->dec_tec_model;
   const uint32_t num_px = p->width * p->height;
   zcrudp_rc_dec_t rc;
@@ -1890,7 +1908,7 @@ static uint32_t port_ec_get_chunk(gpu_pipeline_t *p,
       zcrudp_tec_model_reset(tm, zcvid_ec_delta_stride(p->width, cls), 1U);
     } else if (cls == 8U) {
       zcrudp_tec_run_reset(tm);
-      if (!zcvid_tq_get(&rc, tm, count, out + words, p->bw, p->bh, tq_v4)) return UINT32_MAX;
+      if (!zcvid_tq_get(&rc, tm, count, out + words, p->bw, p->bh, tq_v4, tq_zcrb)) return UINT32_MAX;
       has_tq = true;
       words += count * 2U;
       continue;
@@ -1961,7 +1979,9 @@ static uint32_t port_ec_unpack_records(gpu_pipeline_t *p, const uint8_t *in, siz
                                        uint32_t *out, uint32_t max_words, uint32_t ncls,
                                        bool tq_v4) {
   if (in_len < 1U) return UINT32_MAX;
-  const uint32_t chunks = in[0];
+  const bool tq_zcrb = (in[0] & 0x80U) != 0U;
+  const uint32_t chunks = in[0] & 0x7FU;
+  if (tq_zcrb && !tq_v4) return UINT32_MAX;
   if (chunks < 1U || chunks > ZCVID_EC_MAX_CHUNKS || in_len < 1U + (size_t)chunks * 8U) {
     return UINT32_MAX;
   }
@@ -1976,7 +1996,7 @@ static uint32_t port_ec_unpack_records(gpu_pipeline_t *p, const uint8_t *in, siz
       return UINT32_MAX;
     }
     bool chunk_has_tq = false;
-    uint32_t got = port_ec_get_chunk(p, data, bytes, out + total_words, words, ncls, tq_v4, &chunk_has_tq);
+    uint32_t got = port_ec_get_chunk(p, data, bytes, out + total_words, words, ncls, tq_v4, tq_zcrb, &chunk_has_tq);
     (void)chunk_has_tq;
     if (got != words) {
       fprintf(stderr, "port_ec_unpack_records: chunk %u got=%u != words=%u (bytes=%u ncls=%u)\n",
@@ -2760,6 +2780,11 @@ void gpu_pipeline_zcvid_set_mv16(gpu_pipeline_t *p, bool enable) {
   (void)enable;
 }
 
+void gpu_pipeline_zcvid_set_zcrb(gpu_pipeline_t *p, bool enable) {
+  (void)p;
+  (void)enable;
+}
+
 void gpu_pipeline_zcvid_set_dither(gpu_pipeline_t *p, bool enable) {
   if (p) p->dither = enable;
 }
@@ -3379,7 +3404,7 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
         uint32_t plain_records = num_records - ec_records;
         if (plain_records == 0U && num_records > 0U) {
           size_t chunk_len = port_ec_put_chunk(p, p->raw_rec_buf, p->sort_a,
-                                               num_records, ncls, tq_v4,
+                                               num_records, ncls, tq_v4, false,
                                                p->ec_scratch, p->ec_scratch_cap);
           if (chunk_len > 0U && out_bytes + 9U + chunk_len <= p->enc_out_cap) {
             uint8_t *o = p->enc_out_buf + out_bytes;

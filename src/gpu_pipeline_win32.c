@@ -306,12 +306,14 @@ struct gpu_pipeline_s {
   bool zcvid_dct8;               /* exact 12-mul factored 8x8 HEVC DCT8 (pred 4/5, CABAC v4) */
   bool zcvid_qpel;               /* tile vectors in quarter pels (wide +-60 px range) */
   bool zcvid_mv16;               /* 16x16 sub-tile merge MV (Hahn-Weil Rupture 1 + Axiome A1) */
+  bool zcvid_zcrb;               /* 2-pass Red-Black 4-dir harmonic intra (pred = 6) */
   bool zcvid_dither;             /* ordered dither on the 6-bit rolling intra */
   uint32_t zcvid_tq_qp;          /* transform qp, its own rate loop (ZCVID_TQ_ADAPTIVE) */
   uint32_t zcvid_tq_inter_thr;   /* adaptive mean |luma residual| gate for transform blocks */
   uint32_t zcvid_dec_post_qp;    /* smoothed transform QP for display deblocking */
   uint32_t zcvid_cut_burst;      /* remaining scene-cut VBV burst frames (0 = normal) */
   uint32_t zcvid_cut_cooldown;   /* remaining frames before another GPU scene-cut burst is allowed */
+  uint32_t zcvid_rc_over_streak; /* consecutive non-cut frames above 1.0625x target_words */
   uint32_t zcvid_ncls;           /* record classes in the packed layouts being written */
   uint32_t zcvid_sort_kept;      /* records the last sort kept (unused slots dropped) */
   uint32_t zcvid_last_raw_words; /* record words read back for the last frame, before packing */
@@ -326,11 +328,13 @@ struct gpu_pipeline_s {
   ID3D11ComputeShader *zcvid_cs_tq_mid;        /* budget: first rule, accepted words */
   ID3D11ComputeShader *zcvid_cs_tq_clear;      /* budget: zero 24 tail hist/misc words */
   ID3D11ComputeShader *zcvid_cs_tq_final;      /* budget: starts the record counter */
+  ID3D11ComputeShader *zcvid_cs_tq_pass_b_init;/* ZCRB Pass B histogram/offset handoff */
   ID3D11Buffer *zcvid_tq_scratch_buf;          /* see g_tq_scratch */
   ID3D11UnorderedAccessView *zcvid_tq_scratch_uav;
   ID3D11Buffer *zcvid_tq_stage_buf;            /* transform records before the budget */
   ID3D11UnorderedAccessView *zcvid_tq_stage_uav;
   ID3D11ComputeShader *zcvid_cs_itrans;
+  ID3D11ComputeShader *zcvid_cs_itrans_harm;   /* ZCRB Pass 2c 4-dir harmonic intra (mode == 7) */
   ID3D11Buffer *zcvid_enc_tflag_buf;
   ID3D11UnorderedAccessView *zcvid_enc_tflag_uav;
   ID3D11ShaderResourceView *zcvid_enc_tflag_srv;
@@ -429,6 +433,7 @@ struct gpu_pipeline_s {
   uint32_t zcvid_dec_mv_cap;
   bool zcvid_dec_mvs_zero;
   bool zcvid_dec_has_tq;
+  bool zcvid_dec_has_zcrb;
   uint32_t zcvid_dma_spec_words;
   ID3D11Texture2D *zcvid_dec_tex;
   ID3D11UnorderedAccessView *zcvid_dec_uav;
@@ -2281,6 +2286,7 @@ typedef struct {
   zcrudp_rc_prob_t dct8_hf_has_ac[2];
   zcrudp_rc_prob_t dct8_hf_last_k[2][14];
   zcrudp_rc_prob_t dct8_hf_sig[2][15];
+  zcrudp_rc_prob_t dct8_harm_intra;
 } zcvid_tq_model_t;
 
 typedef struct {
@@ -2356,6 +2362,7 @@ static void zcvid_tq_model_reset(zcvid_tq_model_t *m) {
         for (int c = 0; c < 14; ++c) zcrudp_rc_prob_init(&t->dct8_hf_last_k[i][c], 16384U);
         for (int k = 0; k < 15; ++k) zcrudp_rc_prob_init(&t->dct8_hf_sig[i][k], (k < 4) ? 16000U : 22000U);
       }
+      zcrudp_rc_prob_init(&t->dct8_harm_intra, 16384U);
       InterlockedExchange(&g_tq_model_tpl_state, 2);
     } else {
       while (zcvid_atomic_load_acq(&g_tq_model_tpl_state) != 2) YieldProcessor();
@@ -2506,9 +2513,12 @@ static inline bool zcvid_tq_put_dct8_sb(zcrudp_rc_enc_t * __restrict rc,
                                         zcvid_tq_state_t * __restrict st,
                                         const uint64_t * __restrict keys,
                                         uint32_t i, uint32_t se,
-                                        uint32_t sb_lo) {
+                                        uint32_t sb_lo,
+                                        uint32_t sbx, uint32_t sby,
+                                        bool tq_zcrb) {
   uint32_t pred = ((uint32_t)keys[i] >> 24) & 0xFFU;
-  if (pred != 4U && pred != 5U) return false;
+  bool black_sb = (((sbx + sby) & 1U) == 1U);
+  if (pred != 4U && pred != 5U && !(tq_zcrb && black_sb && pred == 6U)) return false;
   uint32_t is_inter = pred & 1U;
 
   int16_t lv[3][4][16];
@@ -2548,6 +2558,9 @@ static inline bool zcvid_tq_put_dct8_sb(zcrudp_rc_enc_t * __restrict rc,
 
   zcrudp_rc_enc_t lrc = *rc;
   zcrudp_rc_enc_bit(&lrc, &m->pred[1], is_inter);
+  if (tq_zcrb && is_inter == 0U && black_sb) {
+    zcrudp_rc_enc_bit(&lrc, &m->dct8_harm_intra, (pred == 6U) ? 1U : 0U);
+  }
   uint32_t py = pmask & 1U;
   uint32_t pb = (pmask >> 1) & 1U;
   uint32_t pr = (pmask >> 2) & 1U;
@@ -2589,7 +2602,7 @@ static inline bool zcvid_tq_put_dct8_sb(zcrudp_rc_enc_t * __restrict rc,
       if ((b1 | b2) != 0U) zcrudp_rc_enc_bit(&lrc, &m->dct8_csbf[chroma][3], b3);
     }
 
-    if (is_inter == 0U && ((sig[pl][0] & 1U) == 0U)) {
+    if (pred == 4U && ((sig[pl][0] & 1U) == 0U)) {
       st->prev_dct8_dc[pl] = 0;
       st->prev_dct8_qp[pl] = qp;
     }
@@ -2651,9 +2664,11 @@ static inline bool zcvid_tq_put_dct8_sb(zcrudp_rc_enc_t * __restrict rc,
         int32_t val = lv[pl][q][k];
         uint32_t egk_max = 11U;
         if (q == 0U && k == 0U && is_inter == 0U) {
-          int32_t pred_dc = (qp == st->prev_dct8_qp[pl]) ? st->prev_dct8_dc[pl] : 0;
-          st->prev_dct8_dc[pl] = val;
-          st->prev_dct8_qp[pl] = qp;
+          int32_t pred_dc = (pred == 4U && qp == st->prev_dct8_qp[pl]) ? st->prev_dct8_dc[pl] : 0;
+          if (pred == 4U) {
+            st->prev_dct8_dc[pl] = val;
+            st->prev_dct8_qp[pl] = qp;
+          }
           val -= pred_dc;
           uint32_t nz = (val != 0) ? 1U : 0U;
           zcrudp_rc_enc_bit(&lrc, &m->intra_dc_nz[chroma], nz);
@@ -2688,7 +2703,7 @@ static inline bool zcvid_tq_put_dct8_sb(zcrudp_rc_enc_t * __restrict rc,
  * Returns false when the records break the layout (caller falls back to plain). */
 static bool zcvid_tq_put(zcrudp_rc_enc_t * __restrict rc, zcrudp_tec_model_t * __restrict tm,
                         const uint64_t * __restrict keys,
-                        uint32_t num, uint32_t bw, uint32_t bh, bool tq_v4) {
+                        uint32_t num, uint32_t bw, uint32_t bh, bool tq_v4, bool tq_zcrb) {
   zcvid_tq_model_t m;
   zcvid_tq_model_reset(&m);
   zcvid_tq_state_t st;
@@ -2717,7 +2732,7 @@ static bool zcvid_tq_put(zcrudp_rc_enc_t * __restrict rc, zcrudp_tec_model_t * _
     uint32_t pred0 = ((uint32_t)keys[i] >> 24) & 0xFFU;
     uint32_t is_8x8 = 0U;
     if (tq_v4) {
-      if (pred0 == 4U || pred0 == 5U) is_8x8 = 1U;
+      if (pred0 == 4U || pred0 == 5U || (tq_zcrb && pred0 == 6U)) is_8x8 = 1U;
       else if (pred0 > 1U) return false;
     } else {
       if (pred0 > 3U) return false;
@@ -2727,7 +2742,9 @@ static bool zcvid_tq_put(zcrudp_rc_enc_t * __restrict rc, zcrudp_tec_model_t * _
 
     if (is_8x8) {
       if (tq_v4) {
-        if (!zcvid_tq_put_dct8_sb(rc, &m, &st, keys, i, se, sb_lo)) return false;
+        uint32_t sby = sb / sbw;
+        uint32_t sbx = sb - sby * sbw;
+        if (!zcvid_tq_put_dct8_sb(rc, &m, &st, keys, i, se, sb_lo, sbx, sby, tq_zcrb)) return false;
       } else {
         /* Verify all records in this 8x8 superblock are anchored at quadrant 0. */
         uint32_t q0_last = ((uint32_t)(keys[se - 1U] >> 32) & 0x0FFFFFFFU) - sb_lo;
@@ -2877,7 +2894,8 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t * __restrict rc,
                                         uint32_t bw, uint32_t bh,
                                         uint32_t count,
                                         uint32_t * __restrict got_io,
-                                        uint32_t * __restrict out) {
+                                        uint32_t * __restrict out,
+                                        bool tq_zcrb) {
   uint32_t bx0 = sbx * 2U;
   uint32_t by0 = sby * 2U;
   if (bx0 + 1U >= bw || by0 + 1U >= bh) return false;
@@ -2885,6 +2903,9 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t * __restrict rc,
   zcrudp_rc_dec_t lrc = *rc;
   uint32_t is_inter = zcrudp_rc_dec_bit(&lrc, &m->pred[1]);
   uint32_t pred = 4U | is_inter;
+  if (tq_zcrb && is_inter == 0U && (((sbx + sby) & 1U) == 1U)) {
+    if (zcrudp_rc_dec_bit(&lrc, &m->dct8_harm_intra) != 0U) pred = 6U;
+  }
   uint32_t py = zcrudp_rc_dec_bit(&lrc, &m->present[0]);
   uint32_t pb = zcrudp_rc_dec_bit(&lrc, &m->present[1]);
   uint32_t pr = ((py | pb) != 0U) ? zcrudp_rc_dec_bit(&lrc, &m->present[2U + pb]) : 1U;
@@ -2924,7 +2945,7 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t * __restrict rc,
       cm = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
     }
 
-    if (is_inter == 0U && (cm & 1U) == 0U) {
+    if (pred == 4U && (cm & 1U) == 0U) {
       st->prev_dct8_dc[pl] = 0;
       st->prev_dct8_qp[pl] = qp;
     }
@@ -2970,7 +2991,7 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t * __restrict rc,
       }
       if (zcvid_popcount32(sig_mask) > count - got) { *rc = lrc; return false; }
 
-      if (q == 0U && is_inter == 0U && (sig_mask & 1U) == 0U) {
+      if (q == 0U && pred == 4U && (sig_mask & 1U) == 0U) {
         st->prev_dct8_dc[pl] = 0;
         st->prev_dct8_qp[pl] = qp;
       }
@@ -2982,7 +3003,7 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t * __restrict rc,
         sm &= sm - 1U;
         int32_t level = 0;
         if (q == 0U && k == 0U && is_inter == 0U) {
-          int32_t pred_dc = (qp == st->prev_dct8_qp[pl]) ? st->prev_dct8_dc[pl] : 0;
+          int32_t pred_dc = (pred == 4U && qp == st->prev_dct8_qp[pl]) ? st->prev_dct8_dc[pl] : 0;
           int32_t val = 0;
           if (zcrudp_rc_dec_bit(&lrc, &m->intra_dc_nz[chroma]) != 0U) {
             uint32_t neg = zcrudp_rc_dec_bit(&lrc, &m->dc_sign[0][chroma]);
@@ -2998,8 +3019,10 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t * __restrict rc,
           }
           level = pred_dc + val;
           if (level < -2047 || level > 2047) { *rc = lrc; return false; }
-          st->prev_dct8_dc[pl] = level;
-          st->prev_dct8_qp[pl] = qp;
+          if (pred == 4U) {
+            st->prev_dct8_dc[pl] = level;
+            st->prev_dct8_qp[pl] = qp;
+          }
         } else {
           uint32_t neg = (q == 0U && k == 0U)
                              ? zcrudp_rc_dec_bit(&lrc, &m->dc_sign[is_inter][chroma])
@@ -3030,7 +3053,7 @@ static inline bool zcvid_tq_get_dct8_sb(zcrudp_rc_dec_t * __restrict rc,
  * malformed stream. */
 static bool zcvid_tq_get(zcrudp_rc_dec_t * __restrict rc, zcrudp_tec_model_t * __restrict tm,
                         uint32_t count, uint32_t * __restrict out, uint32_t bw, uint32_t bh,
-                        bool tq_v4) {
+                        bool tq_v4, bool tq_zcrb) {
   zcvid_tq_model_t m;
   zcvid_tq_model_reset(&m);
   zcvid_tq_state_t st;
@@ -3070,7 +3093,7 @@ static bool zcvid_tq_get(zcrudp_rc_dec_t * __restrict rc, zcrudp_tec_model_t * _
     uint32_t is_8x8 = zcrudp_rc_dec_bit(&lrc, &m.is_8x8);
     if (is_8x8) {
       if (tq_v4) {
-        if (!zcvid_tq_get_dct8_sb(&lrc, &m, &st, sbx, sby, bw, bh, count, &got, out)) {
+        if (!zcvid_tq_get_dct8_sb(&lrc, &m, &st, sbx, sby, bw, bh, count, &got, out, tq_zcrb)) {
           *rc = lrc;
           return false;
         }
@@ -3101,7 +3124,7 @@ static bool zcvid_tq_get(zcrudp_rc_dec_t * __restrict rc, zcrudp_tec_model_t * _
 static size_t zcvid_ec_put_chunk(gpu_pipeline_t * __restrict p, uint32_t slot,
                                 const uint32_t * __restrict rec,
                                 const uint64_t * __restrict keys, uint32_t num, uint32_t ncls,
-                                bool tq_v4, uint8_t * __restrict out, size_t out_cap) {
+                                bool tq_v4, bool tq_zcrb, uint8_t * __restrict out, size_t out_cap) {
   zcrudp_tec_model_t *tm = (zcrudp_tec_model_t *)p->zcvid_ec_model[slot];
   const uint32_t num_px = p->width * p->height;
   uint32_t counts[ZCVID_CLASSES_MAX] = {0};
@@ -3120,7 +3143,7 @@ static size_t zcvid_ec_put_chunk(gpu_pipeline_t * __restrict p, uint32_t slot,
     } else if (cls == 8U) {
       zcrudp_tec_run_reset(tm);
       if (!zcvid_tq_put(&rc, tm, keys + i, counts[cls],
-                       (p->width + 3U) >> 2, (p->height + 3U) >> 2, tq_v4)) return 0;
+                       (p->width + 3U) >> 2, (p->height + 3U) >> 2, tq_v4, tq_zcrb)) return 0;
       i += counts[cls];
       continue;
     } else {
@@ -3200,7 +3223,7 @@ static size_t zcvid_ec_put_chunk(gpu_pipeline_t * __restrict p, uint32_t slot,
 static uint32_t zcvid_ec_get_chunk(gpu_pipeline_t * __restrict p, uint32_t slot,
                                   const uint8_t * __restrict in,
                                   size_t in_len, uint32_t * __restrict out, uint32_t max_words,
-                                  uint32_t ncls, bool tq_v4, bool * __restrict out_has_tq) {
+                                  uint32_t ncls, bool tq_v4, bool tq_zcrb, bool * __restrict out_has_tq) {
   zcrudp_tec_model_t *tm = (zcrudp_tec_model_t *)p->zcvid_ec_model[slot];
   const uint32_t num_px = p->width * p->height;
   zcrudp_rc_dec_t rc;
@@ -3217,7 +3240,7 @@ static uint32_t zcvid_ec_get_chunk(gpu_pipeline_t * __restrict p, uint32_t slot,
     } else if (cls == 8U) {
       zcrudp_tec_run_reset(tm);
       if (!zcvid_tq_get(&rc, tm, count, out + words,
-                       (p->width + 3U) >> 2, (p->height + 3U) >> 2, tq_v4)) return UINT32_MAX;
+                       (p->width + 3U) >> 2, (p->height + 3U) >> 2, tq_v4, tq_zcrb)) return UINT32_MAX;
       has_tq = true;
       words += count * 2U;
       continue;
@@ -3320,6 +3343,7 @@ typedef struct {
   zcvid_mv_dec_job_t *mv_job;               /* optional overlapped MV decode (job 0) */
   uint32_t ncls;                           /* record classes in the layout */
   bool tq_v4;                              /* CABAC v4 exact 8x8 DCT8 superblocks */
+  bool tq_zcrb;                            /* ZCRB 2-pass harmonic intra (pred == 6) */
 } zcvid_ec_job_t;
 
 static void zcvid_ec_put_job(void *ctx, uint32_t i) {
@@ -3328,7 +3352,7 @@ static void zcvid_ec_put_job(void *ctx, uint32_t i) {
   bool prof = j->p->zcvid_prof_en;
   if (prof) QueryPerformanceCounter(&t0);
   j->len[i] = zcvid_ec_put_chunk(j->p, i, j->rec, j->keys + j->first[i],
-                                j->first[i + 1U] - j->first[i], j->ncls, j->tq_v4,
+                                j->first[i + 1U] - j->first[i], j->ncls, j->tq_v4, j->tq_zcrb,
                                 j->buf[i], j->cap[i]);
   if (prof) {
     QueryPerformanceCounter(&t1);
@@ -3353,7 +3377,7 @@ static void zcvid_ec_get_job(void *ctx, uint32_t idx) {
   if (prof) QueryPerformanceCounter(&t0);
   j->has_tq[i] = false;
   j->ok[i] = zcvid_ec_get_chunk(j->p, i, j->buf[i], j->cap[i], j->out[i], j->words[i],
-                               j->ncls, j->tq_v4, &j->has_tq[i]) == j->words[i];
+                               j->ncls, j->tq_v4, j->tq_zcrb, &j->has_tq[i]) == j->words[i];
   if (prof) {
     QueryPerformanceCounter(&t1);
     j->chunk_us[i] = qpc_delta_us(t0, t1);
@@ -3400,6 +3424,7 @@ static size_t zcvid_ec_pack_records(gpu_pipeline_t *p, const uint32_t *rec,
   job.mv_job = NULL;
   job.ncls = p->zcvid_ncls;
   job.tq_v4 = p->zcvid_tq && p->zcvid_dct8;
+  job.tq_zcrb = job.tq_v4 && p->zcvid_zcrb;
   /* Measured RC-decision cost weights per record class:
    *   delta (0..5): 20; intra2 (6): 24; intra4 (7): 34;
    *   class-8 tq: +4 new SB, +3 new 4x4 block, +2 extra coef. */
@@ -3418,6 +3443,18 @@ static size_t zcvid_ec_pack_records(gpu_pipeline_t *p, const uint32_t *rec,
     }
   }
   const uint32_t tq_start = num_records - ec_cnt[8];
+  if (job.tq_zcrb && ec_cnt[8] > 0U) {
+    bool has_harm6 = false;
+    for (uint32_t k = tq_start; k < num_records; ++k) {
+      if ((((uint32_t)keys[k] >> 24) & 0xFFU) == 6U) {
+        has_harm6 = true;
+        break;
+      }
+    }
+    job.tq_zcrb = has_harm6;
+  } else {
+    job.tq_zcrb = false;
+  }
   const bool use_bkt = bkt_info.valid && (plain_records <= non_tq) && (ec_cnt[8] > 0U);
   uint64_t tq_w = 0;
   if (use_bkt) {
@@ -3545,7 +3582,7 @@ static size_t zcvid_ec_pack_records(gpu_pipeline_t *p, const uint32_t *rec,
   }
   if (total > out_cap) return 0;
   uint8_t *o = out;
-  *o++ = (uint8_t)chunks;
+  *o++ = (uint8_t)(chunks | (job.tq_zcrb ? 0x80U : 0U));
   for (uint32_t c = 0; c < chunks; ++c) {
     uint32_t words = (job.first[c + 1U] - job.first[c]) * 2U;
     uint32_t bytes = (uint32_t)job.len[c];
@@ -3601,7 +3638,9 @@ static uint32_t zcvid_ec_unpack_records_ex(gpu_pipeline_t *p, const uint8_t *in,
                                           uint32_t *out, uint32_t max_words, uint32_t ncls,
                                           bool tq_v4, zcvid_mv_dec_job_t *mv_job) {
   if (in_len < 1U) return UINT32_MAX;
-  const uint32_t chunks = in[0];
+  const bool tq_zcrb = (in[0] & 0x80U) != 0U;
+  const uint32_t chunks = in[0] & 0x7FU;
+  if (tq_zcrb && !tq_v4) return UINT32_MAX;
   if (chunks < 1U || chunks > ZCVID_EC_MAX_CHUNKS || in_len < 1U + (size_t)chunks * 8U) {
     return UINT32_MAX;
   }
@@ -3610,6 +3649,7 @@ static uint32_t zcvid_ec_unpack_records_ex(gpu_pipeline_t *p, const uint8_t *in,
   job.mv_job = mv_job;
   job.ncls = ncls;
   job.tq_v4 = tq_v4;
+  job.tq_zcrb = tq_zcrb;
   const uint8_t *data = in + 1U + (size_t)chunks * 8U;
   size_t left = in_len - 1U - (size_t)chunks * 8U;
   uint32_t total_words = 0;
@@ -3658,6 +3698,7 @@ static uint32_t zcvid_ec_unpack_records_ex(gpu_pipeline_t *p, const uint8_t *in,
     total_words += plain;
   }
   p->zcvid_dec_has_tq = any_tq;
+  p->zcvid_dec_has_zcrb = tq_zcrb;
   return total_words;
 }
 
@@ -4255,9 +4296,11 @@ static int setup_zcvid_hlsl(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
   if (compile_hlsl_cs(p->dev, "zcvid_encode.hlsl", "CSTqScanA", &p->zcvid_cs_tq_scan_a) != 0 ||
       compile_hlsl_cs(p->dev, "zcvid_encode.hlsl", "CSTqMid", &p->zcvid_cs_tq_mid) != 0 ||
       compile_hlsl_cs(p->dev, "zcvid_encode.hlsl", "CSTqClear", &p->zcvid_cs_tq_clear) != 0 ||
+      compile_hlsl_cs(p->dev, "zcvid_encode.hlsl", "CSTqPassBInit", &p->zcvid_cs_tq_pass_b_init) != 0 ||
       compile_hlsl_cs(p->dev, "zcvid_encode.hlsl", "CSTqFinal", &p->zcvid_cs_tq_final) != 0)
     return -20;
-  if (compile_hlsl_cs(p->dev, "zcvid_decode.hlsl", "CSITrans", &p->zcvid_cs_itrans) != 0)
+  if (compile_hlsl_cs(p->dev, "zcvid_decode.hlsl", "CSITrans", &p->zcvid_cs_itrans) != 0 ||
+      compile_hlsl_cs(p->dev, "zcvid_decode.hlsl", "CSITransHarm", &p->zcvid_cs_itrans_harm) != 0)
     return -22;
 
   HRESULT hr = ID3D11Device_CreateShaderResourceView(
@@ -4684,6 +4727,7 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
   p->zcvid_ec = true;
   p->zcvid_qpel = true;
   p->zcvid_mv16 = true;
+  p->zcvid_zcrb = true;
   p->zcvid_tq = true;
   p->zcvid_tq_inter = true;
   p->zcvid_dct8 = true;
@@ -5148,6 +5192,10 @@ void gpu_pipeline_zcvid_set_mv16(gpu_pipeline_t *p, bool enable) {
   if (p && p->use_zcvid) p->zcvid_mv16 = enable;
 }
 
+void gpu_pipeline_zcvid_set_zcrb(gpu_pipeline_t *p, bool enable) {
+  if (p && p->use_zcvid) p->zcvid_zcrb = enable;
+}
+
 void gpu_pipeline_zcvid_set_transform_inter(gpu_pipeline_t *p, bool enable) {
   if (p && p->use_zcvid) p->zcvid_tq_inter = enable;
 }
@@ -5313,6 +5361,7 @@ void gpu_pipeline_destroy(gpu_pipeline_t *p) {
   if (p->zcvid_cs_tq_scan_a) ID3D11ComputeShader_Release(p->zcvid_cs_tq_scan_a);
   if (p->zcvid_cs_tq_mid) ID3D11ComputeShader_Release(p->zcvid_cs_tq_mid);
   if (p->zcvid_cs_tq_clear) ID3D11ComputeShader_Release(p->zcvid_cs_tq_clear);
+  if (p->zcvid_cs_tq_pass_b_init) ID3D11ComputeShader_Release(p->zcvid_cs_tq_pass_b_init);
   if (p->zcvid_cs_tq_final) ID3D11ComputeShader_Release(p->zcvid_cs_tq_final);
   if (p->zcvid_tq_scratch_uav) ID3D11UnorderedAccessView_Release(p->zcvid_tq_scratch_uav);
   if (p->zcvid_tq_scratch_buf) ID3D11Buffer_Release(p->zcvid_tq_scratch_buf);
@@ -5323,6 +5372,7 @@ void gpu_pipeline_destroy(gpu_pipeline_t *p) {
   free(p->zcvid_hint_cpu);
   free(p->dupl_meta);
   if (p->zcvid_cs_itrans) ID3D11ComputeShader_Release(p->zcvid_cs_itrans);
+  if (p->zcvid_cs_itrans_harm) ID3D11ComputeShader_Release(p->zcvid_cs_itrans_harm);
   if (p->zcvid_enc_tflag_srv) ID3D11ShaderResourceView_Release(p->zcvid_enc_tflag_srv);
   if (p->zcvid_enc_tflag_uav) ID3D11UnorderedAccessView_Release(p->zcvid_enc_tflag_uav);
   if (p->zcvid_enc_tflag_buf) ID3D11Buffer_Release(p->zcvid_enc_tflag_buf);
@@ -5951,9 +6001,10 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
     }
 
     bool at_high_qp = run_tq ? (p->zcvid_tq_qp >= 38U) : (p->zcvid_rc_threshold >= 14U);
+    bool tighten_cap = at_high_qp || (run_tq && p->zcvid_rc_over_streak >= 3U);
     uint32_t hard_cap_words = (p->zcvid_cut_burst > 0U)
                                   ? ((target_words * 5U) / 2U) & ~1U
-                                  : at_high_qp
+                                  : tighten_cap
                                         ? (target_words & ~1U)
                                         : ((target_words + (target_words >> 2)) & ~1U);
     if (p->zcvid_cut_burst > 0U) p->zcvid_cut_burst--;
@@ -6002,6 +6053,8 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
     if (frame_qpel) mode_flags |= 16U;
     bool frame_mv16 = p->zcvid_mv16;
     if (frame_mv16) mode_flags |= 512U;
+    bool frame_zcrb = run_tq && p->zcvid_dct8 && p->zcvid_zcrb;
+    if (frame_zcrb) mode_flags |= 1024U;
     /* bit 5: allow GPU scene-cut burst (gated by cooldown so sustained fast
      * whips / noise storms cannot fire scene-cut burst every frame);
      * bit 7: single-frame pure transform keyframe / resync. */
@@ -6175,6 +6228,18 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
       ID3D11DeviceContext_Dispatch(p->ctx, 1, 1, 1);
       ID3D11DeviceContext_CSSetShader(p->ctx, p->zcvid_cs_intra_t, NULL, 0);
       ID3D11DeviceContext_Dispatch(p->ctx, (p->zcvid_tq_blocks + 63U) / 64U, 1, 1);
+      if (frame_zcrb) {
+        ID3D11DeviceContext_CSSetShader(p->ctx, p->zcvid_cs_tq_pass_b_init, NULL, 0);
+        ID3D11DeviceContext_Dispatch(p->ctx, 1, 1, 1);
+        ID3D11DeviceContext_CSSetShader(p->ctx, p->zcvid_cs_intra_t_count, NULL, 0);
+        ID3D11DeviceContext_Dispatch(p->ctx, (p->zcvid_tq_blocks + 63U) / 64U, 1, 1);
+        ID3D11DeviceContext_CSSetShader(p->ctx, p->zcvid_cs_tq_mid, NULL, 0);
+        ID3D11DeviceContext_Dispatch(p->ctx, (p->zcvid_tq_blocks + 63U) / 64U, 1, 1);
+        ID3D11DeviceContext_CSSetShader(p->ctx, p->zcvid_cs_tq_scan_a, NULL, 0);
+        ID3D11DeviceContext_Dispatch(p->ctx, 1, 1, 1);
+        ID3D11DeviceContext_CSSetShader(p->ctx, p->zcvid_cs_intra_t, NULL, 0);
+        ID3D11DeviceContext_Dispatch(p->ctx, (p->zcvid_tq_blocks + 63U) / 64U, 1, 1);
+      }
       ID3D11DeviceContext_CSSetUnorderedAccessViews(p->ctx, 7, 1, &no_uav, NULL);
       ID3D11DeviceContext_CSSetUnorderedAccessViews(p->ctx, 5, 1, &no_uav, NULL);
       if (p->zcvid_prof_en) ID3D11DeviceContext_End(p->ctx, (ID3D11Asynchronous *)p->zcvid_prof_ts[4]);
@@ -6379,6 +6444,15 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
       p->zcvid_static_scene = true;
     }
     if (!kf_burst) {
+      if (!gpu_scene_cut && run_tq) {
+        if (written_words > target_words + (target_words >> 4)) {
+          if (p->zcvid_rc_over_streak < 255U) p->zcvid_rc_over_streak++;
+        } else {
+          p->zcvid_rc_over_streak = 0U;
+        }
+      } else {
+        p->zcvid_rc_over_streak = 0U;
+      }
       /* Separated transform QP loop driven by actual transform demand (tq_wanted):
        * adapts smoothly from QP 6 (near-lossless 4K cinema polish) up to QP 36
        * under normal motion, and handles GPU-detected scene cuts on Frame 0 so
@@ -6425,6 +6499,9 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
           if (next_qp > 40U) next_qp = 40U;
           p->zcvid_tq_qp = next_qp;
         }
+      } else if (p->zcvid_rc_over_streak >= 3U && tq_wanted > (target_words * 3U) / 2U &&
+                 p->zcvid_tq_qp < 38U && (p->zcvid_rc_over_streak & 1U) == 1U) {
+        p->zcvid_tq_qp++;
       } else if (p->zcvid_tq_qp > 34U && tq_wanted <= target_words * 2U) {
         p->zcvid_tq_qp = (p->zcvid_tq_qp >= 36U) ? (p->zcvid_tq_qp - 2U) : 34U;
       } else if (tq_wanted < (target_words * 3U) / 2U && written_words <= target_words) {
@@ -6980,6 +7057,7 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
           LARGE_INTEGER q0, q1;
           QueryPerformanceCounter(&q0);
           p->zcvid_dec_has_tq = false;
+          p->zcvid_dec_has_zcrb = false;
           got_words = overlap_mv
                           ? zcvid_ec_unpack_records_ex(p, bitstream + 8U + mv_bytes,
                                                       len - 8U - mv_bytes, p->zcvid_dec_unpack_buf,
@@ -7096,6 +7174,10 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
       if (frame_has_tq) {
         ID3D11DeviceContext_CSSetShader(p->ctx, p->zcvid_cs_itrans, NULL, 0);
         ID3D11DeviceContext_Dispatch(p->ctx, (p->zcvid_tq_blocks + 63U) / 64U, 1, 1);
+        if (p->zcvid_dec_has_zcrb || (hdr_word & ZCVID_EC_FLAG) == 0U) {
+          ID3D11DeviceContext_CSSetShader(p->ctx, p->zcvid_cs_itrans_harm, NULL, 0);
+          ID3D11DeviceContext_Dispatch(p->ctx, (p->zcvid_tq_blocks + 63U) / 64U, 1, 1);
+        }
       }
     }
 

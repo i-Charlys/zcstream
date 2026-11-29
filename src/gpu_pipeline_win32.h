@@ -129,6 +129,12 @@ void gpu_pipeline_zcvid_set_qpel(gpu_pipeline_t *pipe, bool enable);
 void gpu_pipeline_zcvid_set_mv16(gpu_pipeline_t *pipe, bool enable);
 
 /**
+ * Enables ZCRB 2-pass Red-Black 4-direction edge-weighted harmonic intra
+ * (pred = 6, Wavefront-free GPU intra). Off by default unless enabled/negotiated.
+ */
+void gpu_pipeline_zcvid_set_zcrb(gpu_pipeline_t *pipe, bool enable);
+
+/**
  * Ordered (Bayer 4x4) dither instead of rounding when the rolling refresh
  * falls back to 6-bit samples: no banding on gradients, at the price of fine
  * noise (about 2.6 dB of PSNR on the bench pattern). Encoder only, off by
