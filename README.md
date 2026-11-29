@@ -113,8 +113,22 @@ reference is then interpolated with a separable 4-tap filter (the HEVC chroma
 taps), in integers on both sides so encoder and decoder stay bit-exact on any
 GPU. Bilinear interpolation was tried first: its blur builds up frame after
 frame through the closed loop, and cost 1 to 2 dB against the 4-tap filter.
-The motion search refines its whole-pel winner to the half pel, then the
-quarter pel.
+The motion search (`CSTileMV` + `CSMvSmooth`) refines its whole-pel winner to
+the half pel, then the quarter pel, and `CSSubTileMV` (`gpu_pipeline_zcvid_set_mv16`,
+enabled by default and negotiated via `ZCEC` bit `4`) optionally splits `32×32`
+tiles into `16×16` quadrants using an RDO closed-loop SAD merge-MV gate over
+`(m0, 0, L, R, U, D, ±1 qpel)`.
+
+Measured on NVIDIA TITAN RTX (`1920×1080 @ 120 Hz`, `25 Mbps` target, `180 frames`,
+`PACK=1 EC=1 QPEL=1 TQ=1 TQI=1 CPUDEC=1`, `0` GPU mismatch, `0` `zcvid_gpu_cpu_dec`
+bit-exact mismatch):
+
+| Scene (`1920×1080`) | `Zcvid 32×32` (`MV16=0`) | `Zcvid 16×16 Merge-MV` (`MV16=1`) | Delta (`MV16=1` vs `MV16=0`) | `NVENC` Ref |
+| :--- | :--- | :--- | :--- | :--- |
+| **`MULTI=1`** *(pan BG + UI card + HUD + sprites)* | `46.26 dB` *(min 45.80)* at `27.5 Mbps` | **`49.20 dB`** *(min 48.47)* at **`26.3 Mbps`** | **`+2.94 dB` / `-1.2 Mbps`** *(1.89 ms enc, 0.12 ms dec)* | `30.26 dB` *(21.2 Mbps, 2.36 ms)* |
+| **`FPAN=2.5,1.25`** *(bicubic fractional pan)* | `39.36 dB` *(min 38.65)* at `31.0 Mbps` | **`39.59 dB`** *(min 38.86)* at **`30.3 Mbps`** | **`+0.23 dB` / `-0.7 Mbps`** *(2.57 ms enc, 0.22 ms dec)* | `31.40 dB` *(24.5 Mbps, 2.96 ms)* |
+| **`ZOOM=2`** *(optical zoom)* | `39.59 dB` *(min 39.21)* at `31.4 Mbps` | **`39.66 dB`** *(min 39.15)* at **`31.1 Mbps`** | **`+0.07 dB` / `-0.3 Mbps`** *(2.74 ms enc, 0.25 ms dec)* | `31.57 dB` *(22.4 Mbps, 2.90 ms)* |
+| **`CINEMA=1`** *(hard scene cuts + fade + zoom)* | `43.12 dB` *(min 38.50)* at `27.7 Mbps` | **`43.13 dB`** *(min 38.62)* at `27.7 Mbps` | **`+0.01 dB` (+0.12 min) / `0.0 Mbps`** *(2.02 ms enc, 0.18 ms dec)* | `29.60 dB` *(20.9 Mbps, 2.98 ms)* |
 
 Blocks that need intra (disocclusion) can be coded with the 4x4 integer
 transform of H.264 instead of raw samples (`gpu_pipeline_zcvid_set_transform`,
@@ -217,7 +231,7 @@ frame on camera motion, fewer delta records being left to unpack. When saturated
 target instead of 25 % above it.
 
 `zcrudp_stream` enables them only when the receiver lists them in its `ZCEC`
-notice (bit 0: quarter pel, bit 1: transform blocks, intra and inter). Start
+notice (bit 0: quarter pel, bit 1: transform blocks, bit 2: CABAC v3, bit 3: 8x8 DCT8 v4, bit 4: 16x16 merge-MV). Start
 the receiver first: it compiles its shaders for a few seconds before it listens. Streams that use them
 are marked (a byte after the vectors, a header flag for the 9th record class),
 so the plain layouts stay readable by older decoders.

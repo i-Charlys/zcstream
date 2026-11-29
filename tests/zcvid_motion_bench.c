@@ -230,6 +230,7 @@ int main(int argc, char **argv) {
     if (getenv("TQI")) gpu_pipeline_zcvid_set_transform_inter(gpu, env_flag("TQI", true));
     if (getenv("DCT8")) gpu_pipeline_zcvid_set_dct8(gpu, env_flag("DCT8", true));
     if (getenv("QPEL")) gpu_pipeline_zcvid_set_qpel(gpu, env_flag("QPEL", true));
+    if (getenv("MV16")) gpu_pipeline_zcvid_set_mv16(gpu, env_flag("MV16", true));
     if (getenv("DITHER")) gpu_pipeline_zcvid_set_dither(gpu, env_flag("DITHER", true));
     if (getenv("ECLIMIT")) gpu_pipeline_zcvid_set_entropy_limit(gpu, (uint32_t)atoi(getenv("ECLIMIT")));
     if (getenv("ECTHREADS")) gpu->zcvid_ec_threads = (uint32_t)atoi(getenv("ECTHREADS"));
@@ -264,7 +265,9 @@ int main(int argc, char **argv) {
       return 1;
     }
     zcvid_gpu_dec_reset(&cpu_dec, gpu->zcvid_neutral_y, gpu->zcvid_delta_min);
-    cpu_mvs = (zcvid_mv_t *)calloc((size_t)gpu->zcvid_tiles_x * gpu->zcvid_tiles_y, sizeof(zcvid_mv_t));
+    uint32_t max_mvs = gpu->zcvid_mv16_x * gpu->zcvid_mv16_y;
+    if (gpu->zcvid_tiles_x * gpu->zcvid_tiles_y > max_mvs) max_mvs = gpu->zcvid_tiles_x * gpu->zcvid_tiles_y;
+    cpu_mvs = (zcvid_mv_t *)calloc((size_t)max_mvs, sizeof(zcvid_mv_t));
     D3D11_BUFFER_DESC cbd = {0};
     cbd.ByteWidth = (UINT)((size_t)W * H * sizeof(uint32_t));
     cbd.Usage = D3D11_USAGE_STAGING;
@@ -350,6 +353,62 @@ int main(int argc, char **argv) {
           }
         }
       }
+    } else if (getenv("MULTI")) {
+      /* Mixed-motion scene cutting 32x32 midlines: panning textured BG,
+       * dragged sharp UI card (-3,+2 px/fr), static bottom HUD at y=976 (16px edge),
+       * and fast local 48x48 sprites. */
+      int bx = ((int)k * 2) % W;
+      int by = ((int)k * 1) % H;
+      for (int y = 0; y < H; ++y) {
+        const uint8_t *s = src_img + (size_t)((y + by) % H) * W * 4;
+        uint8_t *d = frm + (size_t)y * W * 4;
+        memcpy(d, s + (size_t)bx * 4, (size_t)(W - bx) * 4);
+        memcpy(d + (size_t)(W - bx) * 4, s, (size_t)bx * 4);
+      }
+      int cx0 = 240 + (int)((W - 700) - (int)((k * 3) % (unsigned)(W - 700)));
+      int cy0 = 140 + (int)((k * 2) % (unsigned)(H - 460));
+      for (int y = cy0; y < cy0 + 280; ++y) {
+        if (y < 0 || y >= H) continue;
+        uint8_t *d = frm + (size_t)y * W * 4;
+        int ly = y - cy0;
+        for (int x = cx0; x < cx0 + 440; ++x) {
+          if (x < 0 || x >= W) continue;
+          int lx = x - cx0;
+          bool border = (lx < 4 || lx >= 436 || ly < 4 || ly >= 276 || ly < 32);
+          uint8_t v = border ? 228 : (uint8_t)(28 + ((lx * 3 + ly * 7) & 31));
+          if (!border && (ly % 24 >= 8 && ly % 24 <= 15) && ((lx + (ly / 24) * 11) % 28 < 18)) v = 210;
+          d[x * 4 + 0] = border ? 90 : v;
+          d[x * 4 + 1] = border ? 180 : (uint8_t)(v + (border ? 0 : 12));
+          d[x * 4 + 2] = border ? 245 : v;
+          d[x * 4 + 3] = 255;
+        }
+      }
+      for (int y = H - 104; y < H; ++y) {
+        uint8_t *d = frm + (size_t)y * W * 4;
+        for (int x = 0; x < W; ++x) {
+          uint8_t bar = ((x / 16 + y / 8) & 1) ? 44 : 26;
+          if (y < H - 100) bar = 200;
+          if ((x % 160 >= 16 && x % 160 < 120) && (y >= H - 72 && y < H - 32)) bar = 225;
+          d[x * 4 + 0] = bar;
+          d[x * 4 + 1] = (y < H - 100) ? 220 : (uint8_t)(bar + 8);
+          d[x * 4 + 2] = bar;
+          d[x * 4 + 3] = 255;
+        }
+      }
+      for (int sp = 0; sp < 3; ++sp) {
+        int sx0 = (160 + sp * 480 + (int)(k * (5 + sp))) % (W - 64);
+        int sy0 = 180 + sp * 192;
+        for (int y = sy0; y < sy0 + 48; ++y) {
+          uint8_t *d = frm + (size_t)y * W * 4;
+          for (int x = sx0; x < sx0 + 48; ++x) {
+            uint8_t t = (uint8_t)(120 + (((x - sx0) * 5 + (y - sy0) * 9) & 127));
+            d[x * 4 + 0] = 60;
+            d[x * 4 + 1] = t;
+            d[x * 4 + 2] = 240;
+            d[x * 4 + 3] = 255;
+          }
+        }
+      }
     } else
     for (int y = 0; y < H; ++y) {
       const uint8_t *s = src_img + (size_t)((y + oy) % H) * W * 4;
@@ -386,29 +445,43 @@ int main(int argc, char **argv) {
       uint32_t rw = pk ? (hw & ZCVID_RECORD_WORDS_MASK) : hw;
       uint32_t ncls = (pk && (hw & ZCVID_V2_FLAG) != 0U) ? 9U : 8U;
       uint32_t nt = gpu->zcvid_tiles_x * gpu->zcvid_tiles_y;
+      uint32_t n16 = gpu->zcvid_mv16_x * gpu->zcvid_mv16_y;
       bool mv_qpel = false;
+      bool mv16 = false;
       bool ec_mv = pk && ((hw & ZCVID_EC_MV_FLAG) != 0U);
       bool wide_mv = pk ? ((hw & ZCVID_WIDE_MV_FLAG) != 0U)
-                        : (mvb == nt * 4U || mvb == nt * 4U + 1U);
+                        : (mvb == nt * 4U || mvb == nt * 4U + 1U || mvb == n16 * 4U + 1U);
       if (mvb == 0U) {
-        memset(cpu_mvs, 0, (size_t)nt * sizeof(zcvid_mv_t));
+        memset(cpu_mvs, 0, (size_t)((n16 > nt) ? n16 : nt) * sizeof(zcvid_mv_t));
       } else if (ec_mv) {
         if (!zcvid_ec_unpack_mvs(bs + 8U, mvb, (int32_t *)cpu_mvs,
-                                gpu->zcvid_tiles_x, gpu->zcvid_tiles_y, &mv_qpel)) {
+                                gpu->zcvid_tiles_x, gpu->zcvid_tiles_y,
+                                gpu->zcvid_mv16_x, gpu->zcvid_mv16_y,
+                                &mv_qpel, &mv16)) {
           dec_err++;
         }
       } else {
         uint32_t run_step = wide_mv ? 5U : 3U;
-        mv_qpel = pk ? (mvb % run_step == 1U) : (mvb == nt * (wide_mv ? 4U : 2U) + 1U);
+        uint8_t last_b = bs[8U + mvb - 1U];
+        bool has_marker = pk ? (mvb % run_step == 1U)
+                             : ((mvb == n16 * (wide_mv ? 4U : 2U) + 1U &&
+                                 (last_b == 0x52U || last_b == 0x53U)) ||
+                                (mvb == nt * (wide_mv ? 4U : 2U) + 1U && last_b == 0x51U));
+        uint32_t mc = nt;
+        if (has_marker) {
+          mv_qpel = (last_b == 0x51U || last_b == 0x53U);
+          mv16 = (last_b == 0x52U || last_b == 0x53U);
+          mc = mv16 ? n16 : nt;
+        }
         if (pk) {
-          uint32_t plen = mv_qpel ? (mvb - 1U) : mvb;
-          if (!zcvid_unpack_mvs(bs + 8U, plen, (int32_t *)cpu_mvs, nt, wide_mv)) dec_err++;
+          uint32_t plen = has_marker ? (mvb - 1U) : mvb;
+          if (!zcvid_unpack_mvs(bs + 8U, plen, (int32_t *)cpu_mvs, mc, wide_mv)) dec_err++;
         } else if (wide_mv) {
           const int16_t *smv = (const int16_t *)(bs + 8U);
-          for (uint32_t i = 0; i < nt; ++i) { cpu_mvs[i].x = smv[i * 2U]; cpu_mvs[i].y = smv[i * 2U + 1U]; }
+          for (uint32_t i = 0; i < mc; ++i) { cpu_mvs[i].x = smv[i * 2U]; cpu_mvs[i].y = smv[i * 2U + 1U]; }
         } else {
           const int8_t *smv = (const int8_t *)(bs + 8U);
-          for (uint32_t i = 0; i < nt; ++i) { cpu_mvs[i].x = smv[i * 2U]; cpu_mvs[i].y = smv[i * 2U + 1U]; }
+          for (uint32_t i = 0; i < mc; ++i) { cpu_mvs[i].x = smv[i * 2U]; cpu_mvs[i].y = smv[i * 2U + 1U]; }
         }
       }
       uint32_t got_w = rw;
@@ -429,7 +502,8 @@ int main(int argc, char **argv) {
       }
       zcvid_gpu_dec_params_t cp = {
           (uint32_t)W, (uint32_t)H, gpu->zcvid_delta_min, gpu->zcvid_delta_max,
-          gpu->zcvid_gamma_q8, gpu->zcvid_neutral_y, mv_qpel ? 1U : 0U, ZCVID_POST_THR
+          gpu->zcvid_gamma_q8, gpu->zcvid_neutral_y,
+          (mv_qpel ? 1U : 0U) | (mv16 ? 2U : 0U), ZCVID_POST_THR
       };
       if (zcvid_gpu_dec_decode_frame(&cpu_dec, &cp, cpu_mvs, recs_ptr, got_w) != 0) dec_err++;
       if ((fr + 1U == total || fr == 60U || fr == 120U) && cpu_cmp_stg) {
@@ -512,7 +586,10 @@ int main(int argc, char **argv) {
           free(fz);
           if ((hw & ZCVID_EC_MV_FLAG) && mvb > 0U) {
             uint8_t *fmv = (uint8_t *)malloc(mvb + 1);
-            int32_t *mv_out = (int32_t *)malloc((size_t)gpu->zcvid_tiles_x * gpu->zcvid_tiles_y * 2U * sizeof(int32_t));
+            uint32_t n16 = gpu->zcvid_mv16_x * gpu->zcvid_mv16_y;
+            uint32_t nt = gpu->zcvid_tiles_x * gpu->zcvid_tiles_y;
+            uint32_t mm = (n16 > nt) ? n16 : nt;
+            int32_t *mv_out = (int32_t *)malloc((size_t)mm * 2U * sizeof(int32_t));
             if (fmv && mv_out) {
               for (unsigned it = 0; it < 20U; ++it) {
                 memcpy(fmv, bs + 8, mvb);
@@ -520,8 +597,9 @@ int main(int argc, char **argv) {
                 for (unsigned q = 0; q < nflip; ++q) fmv[(size_t)rand() * 7919U % mvb] ^= (uint8_t)(1U << (rand() & 7));
                 uint32_t cut = (it & 1U) ? mvb : (uint32_t)((size_t)rand() * 131U % (mvb + 1U));
                 if (it >= 15U) for (uint32_t q = 0; q < mvb; ++q) fmv[q] = (uint8_t)rand();
-                bool fq = false;
-                (void)zcvid_ec_unpack_mvs(fmv, cut, mv_out, gpu->zcvid_tiles_x, gpu->zcvid_tiles_y, &fq);
+                bool fq = false, fm16 = false;
+                (void)zcvid_ec_unpack_mvs(fmv, cut, mv_out, gpu->zcvid_tiles_x, gpu->zcvid_tiles_y,
+                                         gpu->zcvid_mv16_x, gpu->zcvid_mv16_y, &fq, &fm16);
                 fuzz_runs++;
               }
             }
@@ -564,14 +642,16 @@ int main(int argc, char **argv) {
     if (getenv("TRACE") && ((fr >= 118U && fr < 132U) || fr % 40U == 0U)) {
       D3D11_MAPPED_SUBRESOURCE mm = {0};
       uint32_t good = 0, zero = 0;
-      if (SUCCEEDED(ID3D11DeviceContext_Map(gpu->ctx, (ID3D11Resource *)gpu->zcvid_enc_mvs_stg[(gpu->zcvid_stg_idx + ZCVID_STG_RING - 1U) % ZCVID_STG_RING], 0, D3D11_MAP_READ, 0, &mm))) {
+      uint32_t stg_slot = (gpu->zcvid_stg_idx + ZCVID_STG_RING - 1U) % ZCVID_STG_RING;
+      ID3D11Buffer *mv_dbg = gpu->zcvid_mv16 ? gpu->zcvid_enc_mvs16_stg[stg_slot] : gpu->zcvid_enc_mvs_stg[stg_slot];
+      if (SUCCEEDED(ID3D11DeviceContext_Map(gpu->ctx, (ID3D11Resource *)mv_dbg, 0, D3D11_MAP_READ, 0, &mm))) {
         const int32_t *mv = (const int32_t *)mm.pData;
-        uint32_t nt = gpu->zcvid_tiles_x * gpu->zcvid_tiles_y;
+        uint32_t nt = gpu->zcvid_mv16 ? (gpu->zcvid_mv16_x * gpu->zcvid_mv16_y) : (gpu->zcvid_tiles_x * gpu->zcvid_tiles_y);
         for (uint32_t i = 0; i < nt; ++i) {
           if (mv[i*2] == -vx && mv[i*2+1] == -vy) good++;
           if (mv[i*2] == 0 && mv[i*2+1] == 0) zero++;
         }
-        ID3D11DeviceContext_Unmap(gpu->ctx, (ID3D11Resource *)gpu->zcvid_enc_mvs_stg[(gpu->zcvid_stg_idx + ZCVID_STG_RING - 1U) % ZCVID_STG_RING], 0);
+        ID3D11DeviceContext_Unmap(gpu->ctx, (ID3D11Resource *)mv_dbg, 0);
       }
       double ps = 0; gpu_pipeline_zcvid_compute_psnr(gpu, &ps);
       printf("f%3u len=%6zu good=%4u zero=%4u thr=%2u 2x=%d ierr=%3u static=%d psnr=%.1f enc=%.0fus\n", fr, len, good, zero,
@@ -610,9 +690,12 @@ int main(int argc, char **argv) {
     }
     if (fr + 1 == total) {
       D3D11_MAPPED_SUBRESOURCE mm = {0};
-      if (SUCCEEDED(ID3D11DeviceContext_Map(gpu->ctx, (ID3D11Resource *)gpu->zcvid_enc_mvs_stg[(gpu->zcvid_stg_idx + ZCVID_STG_RING - 1U) % ZCVID_STG_RING], 0, D3D11_MAP_READ, 0, &mm))) {
+      uint32_t stg_slot = (gpu->zcvid_stg_idx + ZCVID_STG_RING - 1U) % ZCVID_STG_RING;
+      ID3D11Buffer *mv_dbg = gpu->zcvid_mv16 ? gpu->zcvid_enc_mvs16_stg[stg_slot] : gpu->zcvid_enc_mvs_stg[stg_slot];
+      if (SUCCEEDED(ID3D11DeviceContext_Map(gpu->ctx, (ID3D11Resource *)mv_dbg, 0, D3D11_MAP_READ, 0, &mm))) {
         const int32_t *mv = (const int32_t *)mm.pData;
-        uint32_t nt = gpu->zcvid_tiles_x * gpu->zcvid_tiles_y, exact = 0, zero = 0;
+        uint32_t nt = gpu->zcvid_mv16 ? (gpu->zcvid_mv16_x * gpu->zcvid_mv16_y) : (gpu->zcvid_tiles_x * gpu->zcvid_tiles_y);
+        uint32_t exact = 0, zero = 0;
         for (uint32_t i = 0; i < nt; ++i) {
           if (mv[i*2] == vx && mv[i*2+1] == vy) exact++;
           if (mv[i*2] == 0 && mv[i*2+1] == 0) zero++;
@@ -622,7 +705,7 @@ int main(int argc, char **argv) {
         uint32_t s1 = (nt > 612U) ? 612U : ((nt < 12U) ? nt : 12U);
         for (uint32_t i = s0; i < s1; ++i) printf("(%d,%d)", mv[i*2], mv[i*2+1]);
         puts("]");
-        ID3D11DeviceContext_Unmap(gpu->ctx, (ID3D11Resource *)gpu->zcvid_enc_mvs_stg[(gpu->zcvid_stg_idx + ZCVID_STG_RING - 1U) % ZCVID_STG_RING], 0);
+        ID3D11DeviceContext_Unmap(gpu->ctx, (ID3D11Resource *)mv_dbg, 0);
       }
       if (gpu_pipeline_zcvid_ref_mismatch(gpu, &mm_total) != 0) dec_err++;
       if (dump) dump_bmp(gpu, dump);

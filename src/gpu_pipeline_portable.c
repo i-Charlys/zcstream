@@ -1389,9 +1389,9 @@ static inline void zcvid_ec_pack_mv_tile(zcrudp_rc_enc_t *rc, zcvid_mv_ec_model_
 }
 
 static uint32_t zcvid_ec_pack_mvs(const int32_t *mvs, uint32_t tiles_x, uint32_t tiles_y,
-                                 bool qpel, uint8_t *out, size_t out_cap) {
+                                 bool qpel, bool mv16, uint8_t *out, size_t out_cap) {
   if (out_cap < 2U || tiles_x == 0U || tiles_y == 0U) return 0U;
-  out[0] = qpel ? 1U : 0U;
+  out[0] = (qpel ? 1U : 0U) | (mv16 ? 2U : 0U);
   zcrudp_rc_enc_t rc;
   zcrudp_rc_enc_init(&rc, out + 1U, out_cap - 1U);
   zcvid_mv_ec_model_t m;
@@ -1478,10 +1478,20 @@ static inline uint32_t zcvid_ec_unpack_mv_tile(zcrudp_rc_dec_t *rc, zcvid_mv_ec_
 }
 
 static bool zcvid_ec_unpack_mvs(const uint8_t *in, uint32_t in_len, int32_t *dst,
-                               uint32_t tiles_x, uint32_t tiles_y, bool *out_qpel) {
+                               uint32_t tiles_x, uint32_t tiles_y,
+                               uint32_t mv16_x, uint32_t mv16_y,
+                               bool *out_qpel, bool *out_mv16) {
   if (in_len < 2U || tiles_x == 0U || tiles_y == 0U) return false;
-  if ((in[0] & ~1U) != 0U) return false;
-  *out_qpel = (in[0] & 1U) != 0U;
+  if ((in[0] & ~3U) != 0U) return false;
+  bool qpel = (in[0] & 1U) != 0U;
+  bool mv16 = (in[0] & 2U) != 0U;
+  *out_qpel = qpel;
+  if (out_mv16) *out_mv16 = mv16;
+  if (mv16) {
+    if (mv16_x == 0U || mv16_y == 0U) return false;
+    tiles_x = mv16_x;
+    tiles_y = mv16_y;
+  }
   zcrudp_rc_dec_t rc;
   zcrudp_rc_dec_init(&rc, in + 1U, (size_t)(in_len - 1U));
   zcvid_mv_ec_model_t m;
@@ -2615,8 +2625,12 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
 
   p->src_yuv = (uint8_t *)malloc(num_px * 3U);
   p->raw_rec_buf = (uint32_t *)malloc((size_t)p->raw_rec_cap_words * sizeof(uint32_t));
+  uint32_t mv16_x = (p->width + 15U) >> 4;
+  uint32_t mv16_y = (p->height + 15U) >> 4;
+  uint32_t num_mv16 = mv16_x * mv16_y;
+  size_t max_mv_cap = (size_t)((num_mv16 > p->num_tiles) ? num_mv16 : p->num_tiles) * 2U;
   p->enc_mv_buf = (int32_t *)calloc((size_t)p->num_tiles * 2U, sizeof(int32_t));
-  p->dec_mv_buf = (int32_t *)calloc((size_t)p->num_tiles * 2U, sizeof(int32_t));
+  p->dec_mv_buf = (int32_t *)calloc(max_mv_cap, sizeof(int32_t));
   p->sort_a = (uint64_t *)malloc((size_t)max_rec * sizeof(uint64_t));
   p->sort_b = (uint64_t *)malloc((size_t)max_rec * sizeof(uint64_t));
   p->sort_cap = max_rec;
@@ -2739,6 +2753,11 @@ void gpu_pipeline_zcvid_set_dct8(gpu_pipeline_t *p, bool enable) {
 
 void gpu_pipeline_zcvid_set_qpel(gpu_pipeline_t *p, bool enable) {
   if (p) p->qpel = enable;
+}
+
+void gpu_pipeline_zcvid_set_mv16(gpu_pipeline_t *p, bool enable) {
+  (void)p;
+  (void)enable;
 }
 
 void gpu_pipeline_zcvid_set_dither(gpu_pipeline_t *p, bool enable) {
@@ -3315,7 +3334,7 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
         size_t ec_cap = (p->enc_out_cap > 8U + mv_bytes) ? (p->enc_out_cap - 8U - mv_bytes) : 0U;
         if (ec_cap > mv_bytes) ec_cap = mv_bytes;
         uint32_t ec_bytes = zcvid_ec_pack_mvs(p->enc_mv_buf, p->tiles_x, p->tiles_y,
-                                             p->qpel, ec_tmp, ec_cap);
+                                             p->qpel, false, ec_tmp, ec_cap);
         if (ec_bytes >= 2U && ec_bytes < mv_bytes) {
           memmove(p->enc_out_buf + 8U, ec_tmp, ec_bytes);
           mv_bytes = ec_bytes;
@@ -3440,53 +3459,76 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
   }
 
   bool mv_qpel = false;
+  bool mv16 = false;
   const uint32_t num_tiles = p->num_tiles;
+  const uint32_t mv16_x = (p->width + 15U) >> 4;
+  const uint32_t mv16_y = (p->height + 15U) >> 4;
+  const uint32_t num_mv16 = mv16_x * mv16_y;
   if (mv_bytes == 0U) {
-    memset(p->dec_mv_buf, 0, (size_t)num_tiles * 2U * sizeof(int32_t));
+    memset(p->dec_mv_buf, 0, (size_t)num_mv16 * 2U * sizeof(int32_t));
     p->dec_mvs_zero = true;
   } else {
     bool ec_mv = packed && ((hdr_word & ZCVID_EC_MV_FLAG) != 0U);
     bool wide_mv = packed ? ((hdr_word & ZCVID_WIDE_MV_FLAG) != 0U)
-                          : (mv_bytes == num_tiles * 4U || mv_bytes == num_tiles * 4U + 1U);
+                          : (mv_bytes == num_tiles * 4U || mv_bytes == num_tiles * 4U + 1U ||
+                             mv_bytes == num_mv16 * 4U + 1U);
+    uint32_t mv_count = num_tiles;
     if (ec_mv) {
       if (!zcvid_ec_unpack_mvs(bitstream + 8U, mv_bytes, p->dec_mv_buf,
-                              p->tiles_x, p->tiles_y, &mv_qpel)) {
+                              p->tiles_x, p->tiles_y, mv16_x, mv16_y,
+                              &mv_qpel, &mv16)) {
         fprintf(stderr, "decode: zcvid_ec_unpack_mvs failed (mv_bytes=%u tiles=%ux%u len=%zu)\n",
                 mv_bytes, p->tiles_x, p->tiles_y, len);
         return -1;
       }
     } else {
       uint32_t run_step = wide_mv ? 5U : 3U;
-      mv_qpel = packed ? (mv_bytes % run_step == 1U)
-                       : (mv_bytes == num_tiles * (wide_mv ? 4U : 2U) + 1U);
-      if (mv_qpel && bitstream[8U + mv_bytes - 1U] != 0x51U) {
-        fprintf(stderr, "decode: mv_qpel marker mismatch (got=0x%02x mv_bytes=%u)\n",
-                (unsigned)bitstream[8U + mv_bytes - 1U], mv_bytes);
-        return -1;
+      uint8_t last_b = bitstream[8U + mv_bytes - 1U];
+      bool has_marker = packed
+          ? (mv_bytes % run_step == 1U)
+          : ((mv_bytes == num_mv16 * (wide_mv ? 4U : 2U) + 1U &&
+              (last_b == 0x52U || last_b == 0x53U)) ||
+             (mv_bytes == num_tiles * (wide_mv ? 4U : 2U) + 1U && last_b == 0x51U));
+      if (has_marker) {
+        if (last_b == 0x51U) {
+          mv_qpel = true;
+          mv16 = false;
+        } else if (last_b == 0x52U) {
+          mv_qpel = false;
+          mv16 = true;
+        } else if (last_b == 0x53U) {
+          mv_qpel = true;
+          mv16 = true;
+        } else {
+          fprintf(stderr, "decode: mv marker mismatch (got=0x%02x mv_bytes=%u)\n",
+                  (unsigned)last_b, mv_bytes);
+          return -1;
+        }
+        mv_count = mv16 ? num_mv16 : num_tiles;
       }
       if (packed) {
-        uint32_t payload_len = mv_qpel ? (mv_bytes - 1U) : mv_bytes;
-        if (!zcvid_unpack_mvs(bitstream + 8U, payload_len, p->dec_mv_buf, num_tiles, wide_mv)) {
-          fprintf(stderr, "decode: zcvid_unpack_mvs failed (payload=%u num_tiles=%u wide=%d)\n",
-                  payload_len, num_tiles, wide_mv ? 1 : 0);
+        uint32_t payload_len = has_marker ? (mv_bytes - 1U) : mv_bytes;
+        if (!zcvid_unpack_mvs(bitstream + 8U, payload_len, p->dec_mv_buf, mv_count, wide_mv)) {
+          fprintf(stderr, "decode: zcvid_unpack_mvs failed (payload=%u mv_count=%u wide=%d)\n",
+                  payload_len, mv_count, wide_mv ? 1 : 0);
           return -1;
         }
       } else if (wide_mv) {
         const int16_t *src_mv = (const int16_t *)(bitstream + 8U);
-        for (uint32_t i = 0U; i < num_tiles; ++i) {
+        for (uint32_t i = 0U; i < mv_count; ++i) {
           p->dec_mv_buf[i * 2U + 0U] = (int32_t)src_mv[i * 2U + 0U];
           p->dec_mv_buf[i * 2U + 1U] = (int32_t)src_mv[i * 2U + 1U];
         }
-      } else if (mv_bytes == num_tiles * 2U || mv_qpel) {
+      } else if (mv_bytes == num_tiles * 2U || has_marker) {
         const int8_t *src_mv = (const int8_t *)(bitstream + 8U);
-        for (uint32_t i = 0U; i < num_tiles; ++i) {
+        for (uint32_t i = 0U; i < mv_count; ++i) {
           p->dec_mv_buf[i * 2U + 0U] = (int32_t)src_mv[i * 2U + 0U];
           p->dec_mv_buf[i * 2U + 1U] = (int32_t)src_mv[i * 2U + 1U];
         }
-      } else if (mv_bytes == num_tiles * 8U) {
-        memcpy(p->dec_mv_buf, bitstream + 8U, (size_t)num_tiles * 8U);
+      } else if (mv_bytes == mv_count * 8U) {
+        memcpy(p->dec_mv_buf, bitstream + 8U, (size_t)mv_count * 8U);
       } else {
-        fprintf(stderr, "decode: unexpected mv_bytes=%u (num_tiles=%u)\n", mv_bytes, num_tiles);
+        fprintf(stderr, "decode: unexpected mv_bytes=%u (mv_count=%u)\n", mv_bytes, mv_count);
         return -1;
       }
     }
@@ -3540,7 +3582,7 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
   dp.delta_max = 64U;
   dp.gamma_q8 = p->gamma_q8;
   dp.neutral_y = p->neutral_y;
-  dp.mv_qpel = mv_qpel ? 1U : 0U;
+  dp.mv_qpel = (mv_qpel ? 1U : 0U) | (mv16 ? 2U : 0U);
   dp.post_thr = 0U;
 
   int rc = zcvid_gpu_dec_decode_frame(&p->dec_state, &dp,

@@ -122,6 +122,13 @@ void gpu_pipeline_zcvid_set_dct8(gpu_pipeline_t *pipe, bool enable);
 void gpu_pipeline_zcvid_set_qpel(gpu_pipeline_t *pipe, bool enable);
 
 /**
+ * Enables 16x16 sub-tile merge motion vectors (Hahn-Weil Rupture 1 +
+ * Axiome A1 RDO split gate) on top of the 32x32 smooth MV field.
+ * Negotiated via ZCEC caps bit 4.
+ */
+void gpu_pipeline_zcvid_set_mv16(gpu_pipeline_t *pipe, bool enable);
+
+/**
  * Ordered (Bayer 4x4) dither instead of rounding when the rolling refresh
  * falls back to 6-bit samples: no banding on gradients, at the price of fine
  * noise (about 2.6 dB of PSNR on the bench pattern). Encoder only, off by

@@ -269,6 +269,8 @@ struct gpu_pipeline_s {
   uint32_t zcvid_total_blocks;
   uint32_t zcvid_tiles_x;
   uint32_t zcvid_tiles_y;
+  uint32_t zcvid_mv16_x;
+  uint32_t zcvid_mv16_y;
   uint32_t zcvid_max_record_words;
   uint32_t zcvid_enc_ping;
   uint32_t zcvid_dec_ping;
@@ -303,6 +305,7 @@ struct gpu_pipeline_s {
   bool zcvid_tq_inter;           /* ... and transform-coded motion residual */
   bool zcvid_dct8;               /* exact 12-mul factored 8x8 HEVC DCT8 (pred 4/5, CABAC v4) */
   bool zcvid_qpel;               /* tile vectors in quarter pels (wide +-60 px range) */
+  bool zcvid_mv16;               /* 16x16 sub-tile merge MV (Hahn-Weil Rupture 1 + Axiome A1) */
   bool zcvid_dither;             /* ordered dither on the 6-bit rolling intra */
   uint32_t zcvid_tq_qp;          /* transform qp, its own rate loop (ZCVID_TQ_ADAPTIVE) */
   uint32_t zcvid_tq_inter_thr;   /* adaptive mean |luma residual| gate for transform blocks */
@@ -341,6 +344,7 @@ struct gpu_pipeline_s {
   bool zcvid_dec_use_copy;
   ID3D11ComputeShader *zcvid_cs_tile_mv;
   ID3D11ComputeShader *zcvid_cs_mv_smooth;
+  ID3D11ComputeShader *zcvid_cs_subtile_mv;
   ID3D11ComputeShader *zcvid_cs_encode;
   ID3D11ComputeShader *zcvid_cs_motion_decay;
   ID3D11ComputeShader *zcvid_cs_apply;
@@ -390,6 +394,10 @@ struct gpu_pipeline_s {
   ID3D11UnorderedAccessView *zcvid_enc_mvs_uav[2];
   uint32_t zcvid_mv_ping;
   ID3D11Buffer *zcvid_enc_mvs_stg[ZCVID_STG_RING];
+  ID3D11Buffer *zcvid_enc_mvs16_buf;
+  ID3D11ShaderResourceView *zcvid_enc_mvs16_srv;
+  ID3D11UnorderedAccessView *zcvid_enc_mvs16_uav;
+  ID3D11Buffer *zcvid_enc_mvs16_stg[ZCVID_STG_RING];
   ID3D11Buffer *zcvid_out_records_buf;
   ID3D11UnorderedAccessView *zcvid_out_records_uav;
   ID3D11Buffer *zcvid_out_records_stg[ZCVID_STG_RING];
@@ -3279,7 +3287,9 @@ static uint32_t zcvid_ec_get_chunk(gpu_pipeline_t * __restrict p, uint32_t slot,
 }
 
 static bool zcvid_ec_unpack_mvs(const uint8_t *in, uint32_t in_len, int32_t *dst,
-                               uint32_t tiles_x, uint32_t tiles_y, bool *out_qpel);
+                               uint32_t tiles_x, uint32_t tiles_y,
+                               uint32_t mv16_x, uint32_t mv16_y,
+                               bool *out_qpel, bool *out_mv16);
 
 typedef struct {
   const uint8_t *in;
@@ -3287,7 +3297,10 @@ typedef struct {
   int32_t *dst;
   uint32_t tiles_x;
   uint32_t tiles_y;
+  uint32_t mv16_x;
+  uint32_t mv16_y;
   bool qpel;
+  bool mv16;
   bool ok;
 } zcvid_mv_dec_job_t;
 
@@ -3329,7 +3342,8 @@ static void zcvid_ec_get_job(void *ctx, uint32_t idx) {
   if (j->mv_job) {
     if (idx == 0U) {
       zcvid_mv_dec_job_t *mv = j->mv_job;
-      mv->ok = zcvid_ec_unpack_mvs(mv->in, mv->len, mv->dst, mv->tiles_x, mv->tiles_y, &mv->qpel);
+      mv->ok = zcvid_ec_unpack_mvs(mv->in, mv->len, mv->dst, mv->tiles_x, mv->tiles_y,
+                                   mv->mv16_x, mv->mv16_y, &mv->qpel, &mv->mv16);
       return;
     }
     i = idx - 1U;
@@ -3793,9 +3807,9 @@ static inline void zcvid_ec_pack_mv_tile(zcrudp_rc_enc_t *rc, zcvid_mv_ec_model_
 /* Median-predicted DPCM + adaptive binary range coder for tile motion vectors.
  * Layout: [flags:1 (bit0=qpel)][range-coded stream]. Returns 0 on overflow. */
 static uint32_t zcvid_ec_pack_mvs(const int32_t *mvs, uint32_t tiles_x, uint32_t tiles_y,
-                                 bool qpel, uint8_t *out, size_t out_cap) {
+                                 bool qpel, bool mv16, uint8_t *out, size_t out_cap) {
   if (out_cap < 2U || tiles_x == 0U || tiles_y == 0U) return 0U;
-  out[0] = qpel ? 1U : 0U;
+  out[0] = (qpel ? 1U : 0U) | (mv16 ? 2U : 0U);
   zcrudp_rc_enc_t rc;
   zcrudp_rc_enc_init(&rc, out + 1U, out_cap - 1U);
   zcvid_mv_ec_model_t m;
@@ -3882,10 +3896,20 @@ static inline uint32_t zcvid_ec_unpack_mv_tile(zcrudp_rc_dec_t *rc, zcvid_mv_ec_
 }
 
 static bool zcvid_ec_unpack_mvs(const uint8_t *in, uint32_t in_len, int32_t *dst,
-                               uint32_t tiles_x, uint32_t tiles_y, bool *out_qpel) {
+                               uint32_t tiles_x, uint32_t tiles_y,
+                               uint32_t mv16_x, uint32_t mv16_y,
+                               bool *out_qpel, bool *out_mv16) {
   if (in_len < 2U || tiles_x == 0U || tiles_y == 0U) return false;
-  if ((in[0] & ~1U) != 0U) return false;
-  *out_qpel = (in[0] & 1U) != 0U;
+  if ((in[0] & ~3U) != 0U) return false;
+  bool qpel = (in[0] & 1U) != 0U;
+  bool mv16 = (in[0] & 2U) != 0U;
+  *out_qpel = qpel;
+  if (out_mv16) *out_mv16 = mv16;
+  if (mv16) {
+    if (mv16_x == 0U || mv16_y == 0U) return false;
+    tiles_x = mv16_x;
+    tiles_y = mv16_y;
+  }
   zcrudp_rc_dec_t rc;
   zcrudp_rc_dec_init(&rc, in + 1U, (size_t)(in_len - 1U));
   zcvid_mv_ec_model_t m;
@@ -4212,6 +4236,8 @@ static int setup_zcvid_hlsl(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
     return -19;
   if (compile_hlsl_cs(p->dev, "zcvid_encode.hlsl", "CSMvSmooth", &p->zcvid_cs_mv_smooth) != 0)
     return -19;
+  if (compile_hlsl_cs(p->dev, "zcvid_encode.hlsl", "CSSubTileMV", &p->zcvid_cs_subtile_mv) != 0)
+    return -19;
   if (compile_hlsl_cs(p->dev, "zcvid_encode.hlsl", "CSMotionPred", &p->zcvid_cs_motion_pred) != 0)
     return -19;
   if (compile_hlsl_cs(p->dev, "zcvid_encode.hlsl", "CSEncode", &p->zcvid_cs_encode) != 0)
@@ -4293,7 +4319,11 @@ static int setup_zcvid_hlsl(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
   p->zcvid_total_blocks = (uint32_t)((num_px + 9U) / 10U);
   p->zcvid_tiles_x = (p->width + 31U) / 32U;
   p->zcvid_tiles_y = (p->height + 31U) / 32U;
+  p->zcvid_mv16_x = (p->width + 15U) >> 4;
+  p->zcvid_mv16_y = (p->height + 15U) >> 4;
   uint32_t num_tiles = p->zcvid_tiles_x * p->zcvid_tiles_y;
+  uint32_t num_mv16 = p->zcvid_mv16_x * p->zcvid_mv16_y;
+  uint32_t max_mvs = (num_mv16 > num_tiles) ? num_mv16 : num_tiles;
   p->zcvid_max_record_words = (uint32_t)(2U * num_px + (size_t)p->zcvid_total_blocks * 6U);
 
   if (create_yuvd_pingpong(p->dev, num_px, p->zcvid_neutral_y, p->zcvid_delta_min,
@@ -4391,7 +4421,34 @@ static int setup_zcvid_hlsl(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
   }
 
   memset(&bd, 0, sizeof(bd));
-  bd.ByteWidth = num_tiles * 8U;
+  bd.ByteWidth = num_mv16 * 8U;
+  bd.Usage = D3D11_USAGE_DEFAULT;
+  bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+  bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+  bd.StructureByteStride = 8U;
+  hr = ID3D11Device_CreateBuffer(p->dev, &bd, NULL, &p->zcvid_enc_mvs16_buf);
+  if (FAILED(hr)) return -24;
+  srvd.Buffer.NumElements = num_mv16;
+  hr = ID3D11Device_CreateShaderResourceView(
+      p->dev, (ID3D11Resource *)p->zcvid_enc_mvs16_buf, &srvd, &p->zcvid_enc_mvs16_srv);
+  if (FAILED(hr)) return -24;
+  uavd.Buffer.NumElements = num_mv16;
+  hr = ID3D11Device_CreateUnorderedAccessView(
+      p->dev, (ID3D11Resource *)p->zcvid_enc_mvs16_buf, &uavd, &p->zcvid_enc_mvs16_uav);
+  if (FAILED(hr)) return -24;
+  ID3D11DeviceContext_ClearUnorderedAccessViewUint(p->ctx, p->zcvid_enc_mvs16_uav, zero4);
+
+  memset(&bd, 0, sizeof(bd));
+  bd.ByteWidth = num_mv16 * 8U;
+  bd.Usage = D3D11_USAGE_STAGING;
+  bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  for (uint32_t s = 0; s < ZCVID_STG_RING; ++s) {
+    hr = ID3D11Device_CreateBuffer(p->dev, &bd, NULL, &p->zcvid_enc_mvs16_stg[s]);
+    if (FAILED(hr)) return -24;
+  }
+
+  memset(&bd, 0, sizeof(bd));
+  bd.ByteWidth = max_mvs * 8U;
   bd.Usage = D3D11_USAGE_DYNAMIC;
   bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
   bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -4403,7 +4460,7 @@ static int setup_zcvid_hlsl(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
   memset(&srvd, 0, sizeof(srvd));
   srvd.Format = DXGI_FORMAT_UNKNOWN;
   srvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-  srvd.Buffer.NumElements = num_tiles;
+  srvd.Buffer.NumElements = max_mvs;
   hr = ID3D11Device_CreateShaderResourceView(
       p->dev, (ID3D11Resource *)p->zcvid_dec_mvs_buf, &srvd, &p->zcvid_dec_mvs_srv);
   if (FAILED(hr)) return -24;
@@ -4584,9 +4641,11 @@ static int zcvid_prealloc_host(gpu_pipeline_t *p) {
   if (!p->dupl_meta) return -1;
 
   uint32_t num_tiles = p->zcvid_tiles_x * p->zcvid_tiles_y;
-  p->zcvid_dec_mv_scratch = (int32_t *)calloc((size_t)num_tiles * 2U, sizeof(int32_t));
+  uint32_t num_mv16 = p->zcvid_mv16_x * p->zcvid_mv16_y;
+  uint32_t max_mvs = (num_mv16 > num_tiles) ? num_mv16 : num_tiles;
+  p->zcvid_dec_mv_scratch = (int32_t *)calloc((size_t)max_mvs * 2U, sizeof(int32_t));
   if (!p->zcvid_dec_mv_scratch) return -1;
-  p->zcvid_dec_mv_cap = num_tiles;
+  p->zcvid_dec_mv_cap = max_mvs;
   p->zcvid_dec_unpack_buf = (uint32_t *)malloc((size_t)words * sizeof(uint32_t));
   if (!p->zcvid_dec_unpack_buf) return -1;
   memset(p->zcvid_dec_unpack_buf, 0, (size_t)words * sizeof(uint32_t));
@@ -4624,6 +4683,7 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
   p->zcvid_packed = true;
   p->zcvid_ec = true;
   p->zcvid_qpel = true;
+  p->zcvid_mv16 = true;
   p->zcvid_tq = true;
   p->zcvid_tq_inter = true;
   p->zcvid_dct8 = true;
@@ -5084,6 +5144,10 @@ void gpu_pipeline_zcvid_set_qpel(gpu_pipeline_t *p, bool enable) {
   if (p && p->use_zcvid) p->zcvid_qpel = enable;
 }
 
+void gpu_pipeline_zcvid_set_mv16(gpu_pipeline_t *p, bool enable) {
+  if (p && p->use_zcvid) p->zcvid_mv16 = enable;
+}
+
 void gpu_pipeline_zcvid_set_transform_inter(gpu_pipeline_t *p, bool enable) {
   if (p && p->use_zcvid) p->zcvid_tq_inter = enable;
 }
@@ -5168,6 +5232,7 @@ void gpu_pipeline_destroy(gpu_pipeline_t *p) {
     if (p->zcvid_out_counter_stg[s]) ID3D11Buffer_Release(p->zcvid_out_counter_stg[s]);
     if (p->zcvid_out_records_stg[s]) ID3D11Buffer_Release(p->zcvid_out_records_stg[s]);
     if (p->zcvid_enc_mvs_stg[s]) ID3D11Buffer_Release(p->zcvid_enc_mvs_stg[s]);
+    if (p->zcvid_enc_mvs16_stg[s]) ID3D11Buffer_Release(p->zcvid_enc_mvs16_stg[s]);
   }
   if (p->zcvid_prof_en && p->zcvid_prof_count > 0U) {
     double n = (double)p->zcvid_prof_count;
@@ -5210,6 +5275,9 @@ void gpu_pipeline_destroy(gpu_pipeline_t *p) {
     if (p->zcvid_enc_mvs_srv[i]) ID3D11ShaderResourceView_Release(p->zcvid_enc_mvs_srv[i]);
     if (p->zcvid_enc_mvs_buf[i]) ID3D11Buffer_Release(p->zcvid_enc_mvs_buf[i]);
   }
+  if (p->zcvid_enc_mvs16_uav) ID3D11UnorderedAccessView_Release(p->zcvid_enc_mvs16_uav);
+  if (p->zcvid_enc_mvs16_srv) ID3D11ShaderResourceView_Release(p->zcvid_enc_mvs16_srv);
+  if (p->zcvid_enc_mvs16_buf) ID3D11Buffer_Release(p->zcvid_enc_mvs16_buf);
   for (int i = 0; i < 2; ++i) {
     if (p->zcvid_half_uav[i]) ID3D11UnorderedAccessView_Release(p->zcvid_half_uav[i]);
     if (p->zcvid_half_srv[i]) ID3D11ShaderResourceView_Release(p->zcvid_half_srv[i]);
@@ -5262,6 +5330,7 @@ void gpu_pipeline_destroy(gpu_pipeline_t *p) {
   if (p->zcvid_dec_coef_buf) ID3D11Buffer_Release(p->zcvid_dec_coef_buf);
   if (p->zcvid_dec_tflag_uav) ID3D11UnorderedAccessView_Release(p->zcvid_dec_tflag_uav);
   if (p->zcvid_dec_tflag_buf) ID3D11Buffer_Release(p->zcvid_dec_tflag_buf);
+  if (p->zcvid_cs_subtile_mv) ID3D11ComputeShader_Release(p->zcvid_cs_subtile_mv);
   if (p->zcvid_cs_mv_smooth) ID3D11ComputeShader_Release(p->zcvid_cs_mv_smooth);
   if (p->zcvid_cs_tile_mv) ID3D11ComputeShader_Release(p->zcvid_cs_tile_mv);
 #ifdef ZC_HAVE_NVENC
@@ -5931,6 +6000,8 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
     if (run_tq && p->zcvid_dct8) mode_flags |= 256U;
     bool frame_qpel = p->zcvid_qpel;
     if (frame_qpel) mode_flags |= 16U;
+    bool frame_mv16 = p->zcvid_mv16;
+    if (frame_mv16) mode_flags |= 512U;
     /* bit 5: allow GPU scene-cut burst (gated by cooldown so sustained fast
      * whips / noise storms cannot fire scene-cut burst every frame);
      * bit 7: single-frame pure transform keyframe / resync. */
@@ -6040,6 +6111,9 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
      * coherence filter) - skip cleanly when search_r == 0. */
     if (ecb.search_r == 0U) {
       ID3D11DeviceContext_ClearUnorderedAccessViewUint(p->ctx, p->zcvid_enc_mvs_uav[mv_cur], zero4);
+      if (frame_mv16) {
+        ID3D11DeviceContext_ClearUnorderedAccessViewUint(p->ctx, p->zcvid_enc_mvs16_uav, zero4);
+      }
     } else {
       ID3D11DeviceContext_CSSetShader(p->ctx, p->zcvid_cs_tile_mv, NULL, 0);
       ID3D11DeviceContext_Dispatch(p->ctx, p->zcvid_tiles_x, p->zcvid_tiles_y, 1);
@@ -6056,12 +6130,22 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
       mv_cur = mv_prev;
       mv_prev = tmp_mv;
       p->zcvid_mv_ping = mv_prev;
+
+      if (frame_mv16) {
+        ID3D11DeviceContext_CSSetUnorderedAccessViews(p->ctx, 1, 1, &no_uav, NULL);
+        ID3D11DeviceContext_CSSetShaderResources(p->ctx, 5, 1, &no_srv);
+        ID3D11DeviceContext_CSSetShaderResources(p->ctx, 5, 1, &p->zcvid_enc_mvs_srv[mv_cur]);
+        ID3D11DeviceContext_CSSetUnorderedAccessViews(p->ctx, 1, 1, &p->zcvid_enc_mvs16_uav, NULL);
+        ID3D11DeviceContext_CSSetShader(p->ctx, p->zcvid_cs_subtile_mv, NULL, 0);
+        ID3D11DeviceContext_Dispatch(p->ctx, p->zcvid_tiles_x, p->zcvid_tiles_y, 1);
+      }
     }
     if (p->zcvid_prof_en) ID3D11DeviceContext_End(p->ctx, (ID3D11Asynchronous *)p->zcvid_prof_ts[2]);
 
     /* Unbind g_tile_mvs UAV (u1) and bind current frame's MVs as read-only SRV (t5). */
     ID3D11DeviceContext_CSSetUnorderedAccessViews(p->ctx, 1, 1, &no_uav, NULL);
-    ID3D11DeviceContext_CSSetShaderResources(p->ctx, 5, 1, &p->zcvid_enc_mvs_srv[mv_cur]);
+    ID3D11DeviceContext_CSSetShaderResources(p->ctx, 5, 1,
+                                             frame_mv16 ? &p->zcvid_enc_mvs16_srv : &p->zcvid_enc_mvs_srv[mv_cur]);
 
     /* Pass 1a: CSMotionPred computes FetchRefQ + LeakyStep ONCE per pixel into
      * zcvid_enc_pred_buf (via u5), pre-initializes g_cur_yuvd (u0), and clears
@@ -6131,8 +6215,9 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
           p->ctx, (ID3D11Resource *)p->zcvid_out_records_stg[stg_idx], 0, 0, 0, 0,
           (ID3D11Resource *)p->zcvid_out_records_buf, 0, &box);
     }
-    ID3D11DeviceContext_CopyResource(p->ctx, (ID3D11Resource *)p->zcvid_enc_mvs_stg[stg_idx],
-                                     (ID3D11Resource *)p->zcvid_enc_mvs_buf[mv_cur]);
+    ID3D11DeviceContext_CopyResource(p->ctx,
+                                     (ID3D11Resource *)(frame_mv16 ? p->zcvid_enc_mvs16_stg[stg_idx] : p->zcvid_enc_mvs_stg[stg_idx]),
+                                     (ID3D11Resource *)(frame_mv16 ? p->zcvid_enc_mvs16_buf : p->zcvid_enc_mvs_buf[mv_cur]));
     ID3D11DeviceContext_CopyResource(p->ctx, (ID3D11Resource *)p->zcvid_out_counter_stg[stg_idx],
                                      (ID3D11Resource *)p->zcvid_out_counter_buf);
     if (p->zcvid_prof_en) {
@@ -6203,10 +6288,16 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
     uint32_t mv_bytes = 0U;
     bool wide_mv = false;
     bool ec_mv = false;
-    if (SUCCEEDED(map_read_sync(p->ctx, (ID3D11Resource *)p->zcvid_enc_mvs_stg[stg_idx], &mr))) {
+    ID3D11Buffer *mv_stg = frame_mv16 ? p->zcvid_enc_mvs16_stg[stg_idx] : p->zcvid_enc_mvs_stg[stg_idx];
+    uint32_t mv_gx = frame_mv16 ? p->zcvid_mv16_x : p->zcvid_tiles_x;
+    uint32_t mv_gy = frame_mv16 ? p->zcvid_mv16_y : p->zcvid_tiles_y;
+    uint32_t mv_count = mv_gx * mv_gy;
+    bool need_marker = frame_qpel || frame_mv16;
+    uint8_t mv_marker = frame_mv16 ? (frame_qpel ? 0x53U : 0x52U) : 0x51U;
+    if (SUCCEEDED(map_read_sync(p->ctx, (ID3D11Resource *)mv_stg, &mr))) {
       const int32_t *mvs = (const int32_t *)mr.pData;
       int32_t max_mv = 0;
-      for (uint32_t i = 0; i < num_tiles; ++i) {
+      for (uint32_t i = 0; i < mv_count; ++i) {
         int32_t ax = (mvs[i * 2U] < 0) ? -mvs[i * 2U] : mvs[i * 2U];
         int32_t ay = (mvs[i * 2U + 1U] < 0) ? -mvs[i * 2U + 1U] : mvs[i * 2U + 1U];
         int32_t m = (ax > ay) ? ax : ay;
@@ -6216,14 +6307,14 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
       wide_mv = (max_mv > 127);
       if (p->zcvid_packed) {
         if (any_nz) {
-          mv_bytes = zcvid_pack_mvs(mvs, num_tiles, p->enc_out_buf + 8U, wide_mv);
-          if (frame_qpel && mv_bytes > 0U) p->enc_out_buf[8U + mv_bytes++] = 0x51U;
+          mv_bytes = zcvid_pack_mvs(mvs, mv_count, p->enc_out_buf + 8U, wide_mv);
+          if (need_marker && mv_bytes > 0U) p->enc_out_buf[8U + mv_bytes++] = mv_marker;
           if (p->zcvid_ec && mv_bytes > 16U && max_mv <= 512) {
             uint8_t *ec_tmp = p->enc_out_buf + 8U + mv_bytes;
             size_t ec_cap = (p->enc_out_cap > 8U + mv_bytes) ? (p->enc_out_cap - 8U - mv_bytes) : 0U;
             if (ec_cap > mv_bytes) ec_cap = mv_bytes;
-            uint32_t ec_bytes = zcvid_ec_pack_mvs(mvs, p->zcvid_tiles_x, p->zcvid_tiles_y,
-                                                 frame_qpel, ec_tmp, ec_cap);
+            uint32_t ec_bytes = zcvid_ec_pack_mvs(mvs, mv_gx, mv_gy,
+                                                 frame_qpel, frame_mv16, ec_tmp, ec_cap);
             if (ec_bytes > 0U && ec_bytes < mv_bytes) {
               memmove(p->enc_out_buf + 8U, ec_tmp, ec_bytes);
               mv_bytes = ec_bytes;
@@ -6234,23 +6325,23 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
         p->zcvid_pack_mv_bytes = gpu_scene_cut ? 0U : mv_bytes;
       } else if (any_nz) {
         if (wide_mv) {
-          mv_bytes = num_tiles * 4U;
+          mv_bytes = mv_count * 4U;
           int16_t *dst_mv = (int16_t *)(p->enc_out_buf + 8U);
-          for (uint32_t i = 0; i < num_tiles; ++i) {
+          for (uint32_t i = 0; i < mv_count; ++i) {
             dst_mv[i * 2U + 0U] = (int16_t)mvs[i * 2U + 0U];
             dst_mv[i * 2U + 1U] = (int16_t)mvs[i * 2U + 1U];
           }
         } else {
-          mv_bytes = num_tiles * 2U;
+          mv_bytes = mv_count * 2U;
           int8_t *dst_mv = (int8_t *)(p->enc_out_buf + 8U);
-          for (uint32_t i = 0; i < num_tiles; ++i) {
+          for (uint32_t i = 0; i < mv_count; ++i) {
             dst_mv[i * 2U + 0U] = (int8_t)mvs[i * 2U + 0U];
             dst_mv[i * 2U + 1U] = (int8_t)mvs[i * 2U + 1U];
           }
         }
-        if (frame_qpel) p->enc_out_buf[8U + mv_bytes++] = 0x51U;
+        if (need_marker) p->enc_out_buf[8U + mv_bytes++] = mv_marker;
       }
-      ID3D11DeviceContext_Unmap(p->ctx, (ID3D11Resource *)p->zcvid_enc_mvs_stg[stg_idx], 0);
+      ID3D11DeviceContext_Unmap(p->ctx, (ID3D11Resource *)mv_stg, 0);
       if (gpu_scene_cut) {
         ID3D11DeviceContext_ClearUnorderedAccessViewUint(p->ctx, p->zcvid_enc_mvs_uav[mv_cur], zero4);
       }
@@ -6743,25 +6834,29 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
     record_words = packed ? (hdr_word & ZCVID_RECORD_WORDS_MASK) : hdr_word;
     const uint32_t ncls = (packed && (hdr_word & ZCVID_V2_FLAG) != 0U) ? 9U : 8U;
     bool mv_qpel = false;
+    bool mv16 = false;
     if (record_words > p->zcvid_max_record_words) record_words = p->zcvid_max_record_words;
     if (mv_bytes > len - 8U) return -1;
     if (!packed_records &&
         len < 8U + (size_t)mv_bytes + (size_t)record_words * sizeof(uint32_t)) return -1;
 
     uint32_t num_tiles = p->zcvid_tiles_x * p->zcvid_tiles_y;
-    if (num_tiles > p->zcvid_dec_mv_cap) {
-      if (p->zcvid_dec_mv_cap != 0U) zcvid_note_late_alloc("decoder vectors", (size_t)num_tiles * 8U);
+    uint32_t num_mv16 = p->zcvid_mv16_x * p->zcvid_mv16_y;
+    uint32_t max_mvs = (num_mv16 > num_tiles) ? num_mv16 : num_tiles;
+    if (max_mvs > p->zcvid_dec_mv_cap) {
+      if (p->zcvid_dec_mv_cap != 0U) zcvid_note_late_alloc("decoder vectors", (size_t)max_mvs * 8U);
       int32_t *nb = (int32_t *)realloc(p->zcvid_dec_mv_scratch,
-                                       (size_t)num_tiles * 2U * sizeof(int32_t));
+                                       (size_t)max_mvs * 2U * sizeof(int32_t));
       if (!nb) return -1;
       p->zcvid_dec_mv_scratch = nb;
-      p->zcvid_dec_mv_cap = num_tiles;
+      p->zcvid_dec_mv_cap = max_mvs;
     }
     const void *mv_src = NULL;
-    uint32_t mv_copy_bytes = num_tiles * 8U;
+    uint32_t mv_copy_bytes = max_mvs * 8U;
     bool ec_mv = packed && ((hdr_word & ZCVID_EC_MV_FLAG) != 0U);
     bool wide_mv = packed ? ((hdr_word & ZCVID_WIDE_MV_FLAG) != 0U)
-                          : (mv_bytes == num_tiles * 4U || mv_bytes == num_tiles * 4U + 1U);
+                          : (mv_bytes == num_tiles * 4U || mv_bytes == num_tiles * 4U + 1U ||
+                             mv_bytes == num_mv16 * 4U + 1U);
     bool overlap_mv = (mv_bytes > 0U) && ec_mv && (record_words > 0U) &&
                       packed_records && ((hdr_word & ZCVID_EC_FLAG) != 0U);
     zcvid_mv_dec_job_t mv_job;
@@ -6771,7 +6866,10 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
       mv_job.dst = p->zcvid_dec_mv_scratch;
       mv_job.tiles_x = p->zcvid_tiles_x;
       mv_job.tiles_y = p->zcvid_tiles_y;
+      mv_job.mv16_x = p->zcvid_mv16_x;
+      mv_job.mv16_y = p->zcvid_mv16_y;
       mv_job.qpel = false;
+      mv_job.mv16 = false;
       mv_job.ok = false;
     }
     LARGE_INTEGER dp0 = t0, dp1 = t0, dp2 = t0, dp3 = t0, dp4 = t0;
@@ -6781,35 +6879,57 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
     } else if (mv_bytes == 0U) {
       mv_src = NULL;
       mv_qpel = false;
+      mv16 = false;
     } else if (ec_mv) {
       if (!zcvid_ec_unpack_mvs(bitstream + 8U, mv_bytes, p->zcvid_dec_mv_scratch,
-                              p->zcvid_tiles_x, p->zcvid_tiles_y, &mv_qpel)) {
+                              p->zcvid_tiles_x, p->zcvid_tiles_y,
+                              p->zcvid_mv16_x, p->zcvid_mv16_y, &mv_qpel, &mv16)) {
         return -1;
       }
+      mv_copy_bytes = (mv16 ? num_mv16 : num_tiles) * 8U;
       mv_src = p->zcvid_dec_mv_scratch;
     } else {
-      /* Quarter-pel vectors are followed by one marker byte (0x51):
-       * packed: runs of 3 (narrow) or 5 (wide) bytes + 1; raw: 2 or 4 bytes/tile + 1. */
+      /* Trailing marker byte: 0x51 = 32x32 qpel, 0x52 = 16x16 whole-pel, 0x53 = 16x16 qpel. */
       uint32_t run_step = wide_mv ? 5U : 3U;
-      mv_qpel = packed ? (mv_bytes % run_step == 1U)
-                       : (mv_bytes == num_tiles * (wide_mv ? 4U : 2U) + 1U);
-      if (mv_qpel && bitstream[8U + mv_bytes - 1U] != 0x51U) return -1;
+      uint8_t last_b = bitstream[8U + mv_bytes - 1U];
+      bool has_marker = packed
+          ? (mv_bytes % run_step == 1U)
+          : ((mv_bytes == num_mv16 * (wide_mv ? 4U : 2U) + 1U &&
+              (last_b == 0x52U || last_b == 0x53U)) ||
+             (mv_bytes == num_tiles * (wide_mv ? 4U : 2U) + 1U && last_b == 0x51U));
+      uint32_t mv_count = num_tiles;
+      if (has_marker) {
+        if (last_b == 0x51U) {
+          mv_qpel = true;
+          mv16 = false;
+        } else if (last_b == 0x52U) {
+          mv_qpel = false;
+          mv16 = true;
+        } else if (last_b == 0x53U) {
+          mv_qpel = true;
+          mv16 = true;
+        } else {
+          return -1;
+        }
+        mv_count = mv16 ? num_mv16 : num_tiles;
+      }
+      mv_copy_bytes = mv_count * 8U;
       if (packed) {
-        uint32_t payload_len = mv_qpel ? (mv_bytes - 1U) : mv_bytes;
-        if (!zcvid_unpack_mvs(bitstream + 8U, payload_len, p->zcvid_dec_mv_scratch, num_tiles, wide_mv)) {
+        uint32_t payload_len = has_marker ? (mv_bytes - 1U) : mv_bytes;
+        if (!zcvid_unpack_mvs(bitstream + 8U, payload_len, p->zcvid_dec_mv_scratch, mv_count, wide_mv)) {
           return -1;
         }
         mv_src = p->zcvid_dec_mv_scratch;
       } else if (wide_mv) {
         const int16_t *src_mv = (const int16_t *)(bitstream + 8U);
-        for (uint32_t i = 0; i < num_tiles; ++i) {
+        for (uint32_t i = 0; i < mv_count; ++i) {
           p->zcvid_dec_mv_scratch[i * 2U + 0U] = (int32_t)src_mv[i * 2U + 0U];
           p->zcvid_dec_mv_scratch[i * 2U + 1U] = (int32_t)src_mv[i * 2U + 1U];
         }
         mv_src = p->zcvid_dec_mv_scratch;
-      } else if (mv_bytes == num_tiles * 2U || mv_qpel) {
+      } else if (mv_bytes == num_tiles * 2U || has_marker) {
         const int8_t *src_mv = (const int8_t *)(bitstream + 8U);
-        for (uint32_t i = 0; i < num_tiles; ++i) {
+        for (uint32_t i = 0; i < mv_count; ++i) {
           p->zcvid_dec_mv_scratch[i * 2U + 0U] = (int32_t)src_mv[i * 2U + 0U];
           p->zcvid_dec_mv_scratch[i * 2U + 1U] = (int32_t)src_mv[i * 2U + 1U];
         }
@@ -6828,7 +6948,7 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
         return -1;
       }
       if (!mv_src) {
-        memset(mw.pData, 0, (size_t)num_tiles * 8U);
+        memset(mw.pData, 0, (size_t)max_mvs * 8U);
         p->zcvid_dec_mvs_zero = true;
       } else {
         memcpy(mw.pData, mv_src, mv_copy_bytes);
@@ -6871,7 +6991,11 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
           if (got_words != UINT32_MAX) {
             zcvid_ec_note_time(&p->zcvid_ec_dec_nsw_q8, q0, q1, got_words);
             frame_has_tq = p->zcvid_dec_has_tq;
-            if (overlap_mv) mv_qpel = mv_job.qpel;
+            if (overlap_mv) {
+              if (!mv_job.ok) return -1;
+              mv_qpel = mv_job.qpel;
+              mv16 = mv_job.mv16;
+            }
           }
         } else {
           got_words = zcvid_unpack_records(bitstream + 8U + mv_bytes, len - 8U - mv_bytes,
@@ -6943,7 +7067,7 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
     zcvid_dec_cb_t dcb = {
         p->width, p->height, p->zcvid_delta_min, p->zcvid_delta_max,
         p->zcvid_gamma_q8, p->zcvid_neutral_y, record_words, p->zcvid_tiles_x,
-        mv_qpel ? 1U : 0U, {post_thr, 0, 0}
+        (mv_qpel ? 1U : 0U) | (mv16 ? 2U : 0U), {post_thr, 0, 0}
     };
     ID3D11DeviceContext_UpdateSubresource(p->ctx, (ID3D11Resource *)p->zcvid_dec_cb,
                                           0, NULL, &dcb, 0, 0);
