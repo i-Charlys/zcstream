@@ -29,6 +29,7 @@
 #endif
 
 #include "zc_periph.h"
+#include "gpu_vulkan_probe.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -207,64 +208,55 @@ static const int16_t k_ima_step_table[89] = {
     11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
     32767};
 
+static inline int32_t zc_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
+  v = (v < lo) ? lo : v;
+  return (v > hi) ? hi : v;
+}
+
 static inline uint8_t ima_encode_sample(int16_t sample, zc_adpcm_state_t *st) {
   int32_t pred = st->prev_sample;
-  int32_t idx = st->index;
-  if (idx < 0) idx = 0;
-  if (idx > 88) idx = 88;
+  int32_t idx = zc_clamp_i32((int32_t)st->index, 0, 88);
   int32_t step = k_ima_step_table[idx];
   int32_t diff = (int32_t)sample - pred;
-  uint8_t code = 0;
+  uint32_t code = 0U;
   if (diff < 0) {
-    code = 8;
+    code = 8U;
     diff = -diff;
   }
   int32_t vpdiff = step >> 3;
   if (diff >= step) {
-    code |= 4;
+    code |= 4U;
     diff -= step;
     vpdiff += step;
   }
   step >>= 1;
   if (diff >= step) {
-    code |= 2;
+    code |= 2U;
     diff -= step;
     vpdiff += step;
   }
   step >>= 1;
   if (diff >= step) {
-    code |= 1;
+    code |= 1U;
     vpdiff += step;
   }
-  if (code & 8) pred -= vpdiff;
-  else pred += vpdiff;
-  if (pred > 32767) pred = 32767;
-  if (pred < -32768) pred = -32768;
-  idx += k_ima_index_table[code];
-  if (idx < 0) idx = 0;
-  if (idx > 88) idx = 88;
+  pred = zc_clamp_i32(pred + ((code & 8U) ? -vpdiff : vpdiff), -32768, 32767);
+  idx = zc_clamp_i32(idx + k_ima_index_table[code], 0, 88);
   st->prev_sample = (int16_t)pred;
   st->index = (uint8_t)idx;
-  return (uint8_t)(code & 0x0FU);
+  return (uint8_t)code;
 }
 
 static inline int16_t ima_decode_nibble(uint8_t code, zc_adpcm_state_t *st) {
   int32_t pred = st->prev_sample;
-  int32_t idx = st->index;
-  if (idx < 0) idx = 0;
-  if (idx > 88) idx = 88;
+  int32_t idx = zc_clamp_i32((int32_t)st->index, 0, 88);
   int32_t step = k_ima_step_table[idx];
-  int32_t vpdiff = step >> 3;
-  if (code & 4) vpdiff += step;
-  if (code & 2) vpdiff += (step >> 1);
-  if (code & 1) vpdiff += (step >> 2);
-  if (code & 8) pred -= vpdiff;
-  else pred += vpdiff;
-  if (pred > 32767) pred = 32767;
-  if (pred < -32768) pred = -32768;
-  idx += k_ima_index_table[code & 0x0FU];
-  if (idx < 0) idx = 0;
-  if (idx > 88) idx = 88;
+  int32_t vpdiff = (step >> 3) +
+                   ((code & 4U) ? step : 0) +
+                   ((code & 2U) ? (step >> 1) : 0) +
+                   ((code & 1U) ? (step >> 2) : 0);
+  pred = zc_clamp_i32(pred + ((code & 8U) ? -vpdiff : vpdiff), -32768, 32767);
+  idx = zc_clamp_i32(idx + k_ima_index_table[code & 0x0FU], 0, 88);
   st->prev_sample = (int16_t)pred;
   st->index = (uint8_t)idx;
   return (int16_t)pred;
@@ -303,16 +295,12 @@ int zc_audio_encode_packet(const char magic[4], uint32_t seq, uint8_t channels,
 
   uint8_t *dst = p + state_bytes;
   memset(dst, 0, nibble_bytes);
-  size_t nib_idx = 0;
-  for (uint16_t s = 0; s < samples_per_ch; ++s) {
+  size_t nib_idx = channels; /* s == 0 emits code 0 (already zeroed by memset above) */
+  for (uint16_t s = 1; s < samples_per_ch; ++s) {
     for (uint8_t c = 0; c < channels; ++c) {
       int16_t samp = pcm[(size_t)s * channels + c];
-      uint8_t code = (s == 0U) ? 0U : ima_encode_sample(samp, &state[c]);
-      if ((nib_idx & 1U) == 0U) {
-        dst[nib_idx >> 1] = code;
-      } else {
-        dst[nib_idx >> 1] |= (uint8_t)(code << 4);
-      }
+      uint8_t code = ima_encode_sample(samp, &state[c]);
+      dst[nib_idx >> 1] |= (uint8_t)(code << ((nib_idx & 1U) << 2));
       nib_idx++;
     }
   }
@@ -360,14 +348,15 @@ int zc_audio_decode_packet(const uint8_t *pkt, size_t pkt_len,
   }
 
   const uint8_t *src = p + state_bytes;
-  size_t nib_idx = 0;
-  for (uint16_t s = 0; s < samples_per_ch; ++s) {
+  for (uint8_t c = 0; c < channels; ++c) {
+    out_pcm[c] = st[c].prev_sample;
+  }
+  size_t nib_idx = channels;
+  for (uint16_t s = 1; s < samples_per_ch; ++s) {
     for (uint8_t c = 0; c < channels; ++c) {
-      uint8_t byte = src[nib_idx >> 1];
-      uint8_t code = (uint8_t)(((nib_idx & 1U) == 0U) ? (byte & 0x0FU) : ((byte >> 4) & 0x0FU));
+      uint8_t code = (uint8_t)((src[nib_idx >> 1] >> ((nib_idx & 1U) << 2)) & 0x0FU);
       nib_idx++;
-      out_pcm[(size_t)s * channels + c] =
-          (s == 0U) ? st[c].prev_sample : ima_decode_nibble(code, &st[c]);
+      out_pcm[(size_t)s * channels + c] = ima_decode_nibble(code, &st[c]);
     }
   }
   return (int)samples_per_ch;
@@ -643,6 +632,56 @@ static int periph_x11_err_handler(zc_x11_dpy_t *d, zc_x11_err_ev_t *e) {
   return 0;
 }
 
+typedef unsigned long zc_xid_t;
+typedef struct {
+  unsigned long timestamp;
+  unsigned long configTimestamp;
+  int ncrtc;
+  zc_xid_t *crtcs;
+  int noutput;
+  zc_xid_t *outputs;
+  int nmode;
+  void *modes;
+} zc_xrr_screen_res_t;
+typedef struct {
+  unsigned long timestamp;
+  zc_xid_t crtc;
+  char *name;
+  int nameLen;
+  unsigned long mm_width;
+  unsigned long mm_height;
+  unsigned short connection;
+  unsigned short subpixel_order;
+  int ncrtc;
+  zc_xid_t *crtcs;
+  int nclone;
+  zc_xid_t *clones;
+  int nmode;
+  int npreferred;
+  zc_xid_t *modes;
+} zc_xrr_output_info_t;
+typedef struct {
+  unsigned long timestamp;
+  int x;
+  int y;
+  unsigned int width;
+  unsigned int height;
+  zc_xid_t mode;
+  unsigned short rotation;
+  int noutput;
+  zc_xid_t *outputs;
+  unsigned short rotations;
+  int npossible;
+  zc_xid_t *possible;
+} zc_xrr_crtc_info_t;
+
+typedef zc_xrr_screen_res_t *(*pfn_xrr_get_res_t)(zc_x11_dpy_t *, zc_x11_win_t);
+typedef void (*pfn_xrr_free_res_t)(zc_xrr_screen_res_t *);
+typedef zc_xrr_output_info_t *(*pfn_xrr_get_out_t)(zc_x11_dpy_t *, zc_xrr_screen_res_t *, zc_xid_t);
+typedef void (*pfn_xrr_free_out_t)(zc_xrr_output_info_t *);
+typedef zc_xrr_crtc_info_t *(*pfn_xrr_get_crtc_t)(zc_x11_dpy_t *, zc_xrr_screen_res_t *, zc_xid_t);
+typedef void (*pfn_xrr_free_crtc_t)(zc_xrr_crtc_info_t *);
+
 #endif
 
 /* =========================================================================
@@ -671,6 +710,8 @@ struct zc_input_injector_s {
   void *x11_lib;
   void *xtst_lib;
   zc_x11_dpy_t *dpy;
+  int mon_x;
+  int mon_y;
   int screen_w;
   int screen_h;
   pfn_xclose_dpy_t p_XCloseDisplay;
@@ -731,7 +772,8 @@ zc_input_injector_t *zc_input_injector_create(uint32_t display_idx,
           inj->p_vigem_target_add && inj->p_vigem_target_remove &&
           inj->p_vigem_target_x360_update) {
         PVIGEM_CLIENT cli = p_alloc();
-        if (cli && (p_conn(cli) == 0x20000000UL /* VIGEM_ERROR_NONE */ || p_conn(cli) == 0UL)) {
+        ULONG vrc = cli ? p_conn(cli) : 1UL;
+        if (cli && (vrc == 0x20000000UL /* VIGEM_ERROR_NONE */ || vrc == 0UL)) {
           inj->vigem_dll = dll;
           inj->vigem_client = cli;
         } else {
@@ -782,8 +824,58 @@ zc_input_injector_t *zc_input_injector_create(uint32_t display_idx,
           int evb = 0, erb = 0, maj = 0, minv = 0;
           if (p_q(inj->dpy, &evb, &erb, &maj, &minv)) {
             int scr = p_scr(inj->dpy);
+            inj->mon_x = 0;
+            inj->mon_y = 0;
             inj->screen_w = p_dw(inj->dpy, scr);
             inj->screen_h = p_dh(inj->dpy, scr);
+            pfn_xroot_win_t p_root = NULL;
+            zc_dlsym_copy(inj->x11_lib, &p_root, sizeof(p_root), "XRootWindow");
+            void *xrr = dlopen("libXrandr.so.2", RTLD_LAZY);
+            if (!xrr) xrr = dlopen("libXrandr.so", RTLD_LAZY);
+            if (xrr && p_root) {
+              pfn_xrr_get_res_t p_res = NULL;
+              pfn_xrr_free_res_t p_fres = NULL;
+              pfn_xrr_get_out_t p_out = NULL;
+              pfn_xrr_free_out_t p_fout = NULL;
+              pfn_xrr_get_crtc_t p_crtc = NULL;
+              pfn_xrr_free_crtc_t p_fcrtc = NULL;
+              zc_dlsym_copy(xrr, &p_res, sizeof(p_res), "XRRGetScreenResourcesCurrent");
+              if (!p_res) zc_dlsym_copy(xrr, &p_res, sizeof(p_res), "XRRGetScreenResources");
+              zc_dlsym_copy(xrr, &p_fres, sizeof(p_fres), "XRRFreeScreenResources");
+              zc_dlsym_copy(xrr, &p_out, sizeof(p_out), "XRRGetOutputInfo");
+              zc_dlsym_copy(xrr, &p_fout, sizeof(p_fout), "XRRFreeOutputInfo");
+              zc_dlsym_copy(xrr, &p_crtc, sizeof(p_crtc), "XRRGetCrtcInfo");
+              zc_dlsym_copy(xrr, &p_fcrtc, sizeof(p_fcrtc), "XRRFreeCrtcInfo");
+              if (p_res && p_fres && p_out && p_fout && p_crtc && p_fcrtc) {
+                zc_xrr_screen_res_t *res = p_res(inj->dpy, p_root(inj->dpy, scr));
+                if (res) {
+                  uint32_t mon_idx = 0U;
+                  for (int oi = 0; oi < res->noutput; ++oi) {
+                    zc_xrr_output_info_t *oinfo = p_out(inj->dpy, res, res->outputs[oi]);
+                    if (!oinfo) continue;
+                    if (oinfo->connection == 0U && oinfo->crtc != 0UL) {
+                      zc_xrr_crtc_info_t *ci = p_crtc(inj->dpy, res, oinfo->crtc);
+                      if (ci && ci->width >= 16U && ci->height >= 16U) {
+                        if (mon_idx == display_idx) {
+                          inj->mon_x = ci->x;
+                          inj->mon_y = ci->y;
+                          inj->screen_w = (int)ci->width;
+                          inj->screen_h = (int)ci->height;
+                          p_fcrtc(ci);
+                          p_fout(oinfo);
+                          break;
+                        }
+                        mon_idx++;
+                      }
+                      if (ci) p_fcrtc(ci);
+                    }
+                    p_fout(oinfo);
+                  }
+                  p_fres(res);
+                }
+              }
+            }
+            if (xrr) dlclose(xrr);
           } else {
             inj->p_XCloseDisplay(inj->dpy);
             inj->dpy = NULL;
@@ -797,6 +889,91 @@ zc_input_injector_t *zc_input_injector_create(uint32_t display_idx,
   }
 #endif
   return inj;
+}
+
+void zc_input_injector_set_display(zc_input_injector_t *inj, uint32_t display_idx) {
+  if (!inj) return;
+  inj->display_idx = display_idx;
+#ifdef _WIN32
+  zc_mon_enum_t me;
+  memset(&me, 0, sizeof(me));
+  me.target_idx = display_idx;
+  EnumDisplayMonitors(NULL, NULL, win_mon_enum_cb, (LPARAM)&me);
+  if (me.found) {
+    inj->mon_rect = me.rect;
+    inj->have_mon = true;
+  } else {
+    inj->mon_rect.left = 0;
+    inj->mon_rect.top = 0;
+    inj->mon_rect.right = GetSystemMetrics(SM_CXSCREEN);
+    inj->mon_rect.bottom = GetSystemMetrics(SM_CYSCREEN);
+    inj->have_mon = (inj->mon_rect.right > 0 && inj->mon_rect.bottom > 0);
+  }
+#else
+  if (inj->dpy && inj->x11_lib) {
+    pfn_xdef_scr_t p_scr = NULL;
+    pfn_xdisp_w_t p_dw = NULL;
+    pfn_xdisp_h_t p_dh = NULL;
+    pfn_xroot_win_t p_root = NULL;
+    zc_dlsym_copy(inj->x11_lib, &p_scr, sizeof(p_scr), "XDefaultScreen");
+    zc_dlsym_copy(inj->x11_lib, &p_dw, sizeof(p_dw), "XDisplayWidth");
+    zc_dlsym_copy(inj->x11_lib, &p_dh, sizeof(p_dh), "XDisplayHeight");
+    zc_dlsym_copy(inj->x11_lib, &p_root, sizeof(p_root), "XRootWindow");
+    if (p_scr && p_dw && p_dh) {
+      int scr = p_scr(inj->dpy);
+      inj->mon_x = 0;
+      inj->mon_y = 0;
+      inj->screen_w = p_dw(inj->dpy, scr);
+      inj->screen_h = p_dh(inj->dpy, scr);
+      void *xrr = dlopen("libXrandr.so.2", RTLD_LAZY);
+      if (!xrr) xrr = dlopen("libXrandr.so", RTLD_LAZY);
+      if (xrr && p_root) {
+        pfn_xrr_get_res_t p_res = NULL;
+        pfn_xrr_free_res_t p_fres = NULL;
+        pfn_xrr_get_out_t p_out = NULL;
+        pfn_xrr_free_out_t p_fout = NULL;
+        pfn_xrr_get_crtc_t p_crtc = NULL;
+        pfn_xrr_free_crtc_t p_fcrtc = NULL;
+        zc_dlsym_copy(xrr, &p_res, sizeof(p_res), "XRRGetScreenResourcesCurrent");
+        if (!p_res) zc_dlsym_copy(xrr, &p_res, sizeof(p_res), "XRRGetScreenResources");
+        zc_dlsym_copy(xrr, &p_fres, sizeof(p_fres), "XRRFreeScreenResources");
+        zc_dlsym_copy(xrr, &p_out, sizeof(p_out), "XRRGetOutputInfo");
+        zc_dlsym_copy(xrr, &p_fout, sizeof(p_fout), "XRRFreeOutputInfo");
+        zc_dlsym_copy(xrr, &p_crtc, sizeof(p_crtc), "XRRGetCrtcInfo");
+        zc_dlsym_copy(xrr, &p_fcrtc, sizeof(p_fcrtc), "XRRFreeCrtcInfo");
+        if (p_res && p_fres && p_out && p_fout && p_crtc && p_fcrtc) {
+          zc_xrr_screen_res_t *res = p_res(inj->dpy, p_root(inj->dpy, scr));
+          if (res) {
+            uint32_t mon_idx = 0U;
+            for (int oi = 0; oi < res->noutput; ++oi) {
+              zc_xrr_output_info_t *oinfo = p_out(inj->dpy, res, res->outputs[oi]);
+              if (!oinfo) continue;
+              if (oinfo->connection == 0 && oinfo->crtc != 0UL) {
+                zc_xrr_crtc_info_t *ci = p_crtc(inj->dpy, res, oinfo->crtc);
+                if (ci && ci->width > 0U && ci->height > 0U) {
+                  if (mon_idx == display_idx) {
+                    inj->mon_x = ci->x;
+                    inj->mon_y = ci->y;
+                    inj->screen_w = (int)ci->width;
+                    inj->screen_h = (int)ci->height;
+                    p_fcrtc(ci);
+                    p_fout(oinfo);
+                    break;
+                  }
+                  mon_idx++;
+                }
+                if (ci) p_fcrtc(ci);
+              }
+              p_fout(oinfo);
+            }
+            p_fres(res);
+          }
+        }
+      }
+      if (xrr) dlclose(xrr);
+    }
+  }
+#endif
 }
 
 void zc_input_injector_destroy(zc_input_injector_t *inj) {
@@ -927,8 +1104,9 @@ int zc_input_injector_apply_input(zc_input_injector_t *inj, const zc_input_event
   g_periph_x11_err = 0;
   if (ev->kind == ZC_INPUT_KEY) {
     uint16_t evdev = 0;
-    if (!zc_scancode_set1_to_evdev(ev->code, &evdev,
-                                   (ev->flags & ZC_INPUT_FLAG_EXTENDED) != 0U)) {
+    if (!zc_scancode_set1_to_evdev(ev->code,
+                                   (ev->flags & ZC_INPUT_FLAG_EXTENDED) != 0U,
+                                   &evdev)) {
       return -1;
     }
     unsigned int kc = (unsigned int)evdev + 8U;
@@ -939,8 +1117,8 @@ int zc_input_injector_apply_input(zc_input_injector_t *inj, const zc_input_event
   if (ev->kind == ZC_INPUT_MOUSE_ABS) {
     int32_t nx = ev->x < 0 ? 0 : (ev->x > 65535 ? 65535 : ev->x);
     int32_t ny = ev->y < 0 ? 0 : (ev->y > 65535 ? 65535 : ev->y);
-    int px = (int)(((int64_t)nx * (inj->screen_w > 1 ? inj->screen_w - 1 : 0)) / 65535);
-    int py = (int)(((int64_t)ny * (inj->screen_h > 1 ? inj->screen_h - 1 : 0)) / 65535);
+    int px = inj->mon_x + (int)(((int64_t)nx * (inj->screen_w > 1 ? inj->screen_w - 1 : 0)) / 65535);
+    int py = inj->mon_y + (int)(((int64_t)ny * (inj->screen_h > 1 ? inj->screen_h - 1 : 0)) / 65535);
     inj->p_XTestFakeMotionEvent(inj->dpy, -1, px, py, 0UL);
     inj->p_XFlush(inj->dpy);
     return 0;
@@ -1173,11 +1351,13 @@ void zc_gamepad_poller_destroy(zc_gamepad_poller_t *poller) {
   free(poller);
 }
 
+#if defined(_WIN32) || defined(__linux__)
 static bool gp_state_differs(const zc_gamepad_state_t *a, const zc_gamepad_state_t *b) {
   return a->connected != b->connected || a->buttons != b->buttons ||
          a->lt != b->lt || a->rt != b->rt || a->lx != b->lx || a->ly != b->ly ||
          a->rx != b->rx || a->ry != b->ry;
 }
+#endif
 
 int zc_gamepad_poller_poll(zc_gamepad_poller_t *poller,
                            zc_gamepad_state_t out_states[ZC_MAX_GAMEPADS],
@@ -1506,6 +1686,8 @@ static DWORD WINAPI wasapi_capture_thread(LPVOID arg) {
               s = (int16_t)(fv * 32767.0f);
             } else if (mix_fmt->wBitsPerSample == 16) {
               s = ((const int16_t *)data)[si * in_ch + sc];
+            } else if (mix_fmt->wBitsPerSample == 32) {
+              s = (int16_t)(((const int32_t *)data)[si * in_ch + sc] >> 16);
             }
           }
           accum[accum_frames * e->channels + c] = s;
@@ -1857,8 +2039,143 @@ void zc_audio_engine_stop(zc_audio_engine_t *eng) {
 }
 
 /* =========================================================================
+ * Bidirectional Clipboard Sync (ZCCB)
+ * ========================================================================= */
+
+int zc_clipboard_pack(uint32_t seq, const char *utf8, size_t len,
+                      uint8_t *out_pkt, size_t out_cap) {
+  if (!utf8 || !out_pkt || out_cap < ZC_CLIPBOARD_HDR_SIZE) return -1;
+  size_t avail = out_cap - ZC_CLIPBOARD_HDR_SIZE;
+  if (len > ZC_CLIPBOARD_MAX_BYTES) len = ZC_CLIPBOARD_MAX_BYTES;
+  if (len > avail) len = avail;
+  memcpy(out_pkt, ZC_CLIPBOARD_MAGIC, 4);
+  wr_u32_le(out_pkt + 4, seq);
+  wr_u16_le(out_pkt + 8, (uint16_t)len);
+  if (len > 0U) memcpy(out_pkt + ZC_CLIPBOARD_HDR_SIZE, utf8, len);
+  return (int)(ZC_CLIPBOARD_HDR_SIZE + len);
+}
+
+int zc_clipboard_unpack(const uint8_t *pkt, size_t pkt_len,
+                        uint32_t *out_seq, char *out_utf8, size_t out_cap) {
+  if (!pkt || !out_utf8 || out_cap == 0U || pkt_len < ZC_CLIPBOARD_HDR_SIZE) return -1;
+  if (memcmp(pkt, ZC_CLIPBOARD_MAGIC, 4) != 0) return -1;
+  uint32_t seq = rd_u32_le(pkt + 4);
+  uint16_t len = rd_u16_le(pkt + 8);
+  if (len > ZC_CLIPBOARD_MAX_BYTES || (size_t)ZC_CLIPBOARD_HDR_SIZE + (size_t)len > pkt_len) {
+    return -1;
+  }
+  size_t copy_n = ((size_t)len < out_cap - 1U) ? (size_t)len : (out_cap - 1U);
+  if (copy_n > 0U) memcpy(out_utf8, pkt + ZC_CLIPBOARD_HDR_SIZE, copy_n);
+  out_utf8[copy_n] = '\0';
+  if (out_seq) *out_seq = seq;
+  return (int)copy_n;
+}
+
+int zc_clipboard_get_text(char *out_utf8, size_t out_cap) {
+  if (!out_utf8 || out_cap < 2U) return -1;
+  out_utf8[0] = '\0';
+#ifdef _WIN32
+  if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(NULL)) return -1;
+  int rc = -1;
+  HANDLE h = GetClipboardData(CF_UNICODETEXT);
+  if (h) {
+    const wchar_t *ws = (const wchar_t *)GlobalLock(h);
+    if (ws) {
+      int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, out_utf8, (int)out_cap, NULL, NULL);
+      GlobalUnlock(h);
+      if (n > 1) {
+        out_utf8[out_cap - 1U] = '\0';
+        rc = (int)strlen(out_utf8);
+      }
+    }
+  }
+  CloseClipboard();
+  return rc;
+#else
+  const char *wdisp = getenv("WAYLAND_DISPLAY");
+  const char *xdisp = getenv("DISPLAY");
+  if ((!wdisp || !wdisp[0]) && (!xdisp || !xdisp[0])) return -1;
+  static int clip_tool = -1; /* -1: unknown, 0: none, 1: wl, 2: xclip, 3: xsel */
+  if (clip_tool < 0) {
+    if (wdisp && wdisp[0] && system("command -v wl-paste >/dev/null 2>&1") == 0) {
+      clip_tool = 1;
+    } else if (xdisp && xdisp[0] && system("command -v xclip >/dev/null 2>&1") == 0) {
+      clip_tool = 2;
+    } else if (xdisp && xdisp[0] && system("command -v xsel >/dev/null 2>&1") == 0) {
+      clip_tool = 3;
+    } else {
+      clip_tool = 0;
+    }
+  }
+  const char *cmd = (clip_tool == 1) ? "wl-paste --no-newline 2>/dev/null"
+                  : (clip_tool == 2) ? "xclip -o -selection clipboard 2>/dev/null"
+                  : (clip_tool == 3) ? "xsel -ob 2>/dev/null"
+                                     : NULL;
+  if (!cmd) return -1;
+  FILE *fp = popen(cmd, "r");
+  if (!fp) return -1;
+  size_t nr = fread(out_utf8, 1U, out_cap - 1U, fp);
+  out_utf8[nr] = '\0';
+  int st = pclose(fp);
+  if (st != 0 || nr == 0U) return -1;
+  return (int)nr;
+#endif
+}
+
+int zc_clipboard_set_text(const char *utf8) {
+  if (!utf8) return -1;
+#ifdef _WIN32
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+  if (wlen <= 0) return -1;
+  if (!OpenClipboard(NULL)) return -1;
+  EmptyClipboard();
+  HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (size_t)wlen * sizeof(wchar_t));
+  if (!hg) {
+    CloseClipboard();
+    return -1;
+  }
+  wchar_t *wdst = (wchar_t *)GlobalLock(hg);
+  if (wdst) {
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wdst, wlen);
+    GlobalUnlock(hg);
+    SetClipboardData(CF_UNICODETEXT, hg);
+  } else {
+    GlobalFree(hg);
+  }
+  CloseClipboard();
+  return 0;
+#else
+  const char *wdisp = getenv("WAYLAND_DISPLAY");
+  const char *xdisp = getenv("DISPLAY");
+  if ((!wdisp || !wdisp[0]) && (!xdisp || !xdisp[0])) return -1;
+  const char *cmd = NULL;
+  if (wdisp && wdisp[0] && system("command -v wl-copy >/dev/null 2>&1") == 0) {
+    cmd = "wl-copy >/dev/null 2>&1";
+  } else if (xdisp && xdisp[0] && system("command -v xclip >/dev/null 2>&1") == 0) {
+    cmd = "xclip -i -selection clipboard >/dev/null 2>&1";
+  } else if (xdisp && xdisp[0] && system("command -v xsel >/dev/null 2>&1") == 0) {
+    cmd = "xsel -ib >/dev/null 2>&1";
+  }
+  if (!cmd) return -1;
+  FILE *fp = popen(cmd, "w");
+  if (!fp) return -1;
+  size_t len = strlen(utf8);
+  if (len > ZC_CLIPBOARD_MAX_BYTES) len = ZC_CLIPBOARD_MAX_BYTES;
+  size_t nw = fwrite(utf8, 1U, len, fp);
+  pclose(fp);
+  return (nw == len) ? 0 : -1;
+#endif
+}
+
+/* =========================================================================
  * Device Enumeration (--list-devices)
  * ========================================================================= */
+
+static void zc_sanitize_field(char *s) {
+  for (; *s; ++s) {
+    if (*s == '|' || *s == '\r' || *s == '\n') *s = ' ';
+  }
+}
 
 #ifdef _WIN32
 static void print_wasapi_endpoints(FILE *out, IMMDeviceEnumerator *en, EDataFlow flow,
@@ -1893,8 +2210,37 @@ static void print_wasapi_endpoints(FILE *out, IMMDeviceEnumerator *en, EDataFlow
 }
 #endif
 
+static void print_gpu_devices(FILE *out) {
+  zc_vk_device_info_t vk_devs[4];
+  memset(vk_devs, 0, sizeof(vk_devs));
+  uint32_t vk_cnt = zc_vk_probe_devices(vk_devs, 4U);
+  if (vk_cnt > 0U) {
+    for (uint32_t i = 0U; i < vk_cnt; ++i) {
+      char vendor[32], name[256];
+      snprintf(vendor, sizeof(vendor), "%s", vk_devs[i].vendor_name);
+      snprintf(name, sizeof(name), "%s", vk_devs[i].device_name);
+      zc_sanitize_field(vendor);
+      zc_sanitize_field(name);
+#ifdef _WIN32
+      const char *backend = (vk_devs[i].device_type != 4U) ? "Vulkan/D3D11" : "Vulkan";
+#else
+      const char *backend = "Vulkan";
+#endif
+      fprintf(out, "GPU|%u|%s|%s|%s\n", (unsigned)i, vendor, name, backend);
+    }
+  } else {
+#ifdef _WIN32
+    fprintf(out, "GPU|0|Windows|D3D11 Display Adapter|D3D11\n");
+#else
+    fprintf(out, "GPU|0|Portable|CPU SIMD/Scalar|Portable\n");
+#endif
+  }
+}
+
 void zc_periph_print_devices(FILE *out) {
   if (!out) out = stdout;
+
+  print_gpu_devices(out);
 
 #ifdef _WIN32
   zc_mon_print_t mp = {out, 0};
@@ -1904,7 +2250,7 @@ void zc_periph_print_devices(FILE *out) {
             GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
   }
 
-  CoInitializeEx(NULL, COINIT_MULTITHREADED);
+  HRESULT hr_co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
   IMMDeviceEnumerator *en = NULL;
   if (SUCCEEDED(CoCreateInstance(&ZC_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
                                  &ZC_IID_IMMDeviceEnumerator, (void **)&en)) &&
@@ -1913,7 +2259,7 @@ void zc_periph_print_devices(FILE *out) {
     print_wasapi_endpoints(out, en, eCapture, "AUDIO_IN");
     IMMDeviceEnumerator_Release(en);
   }
-  CoUninitialize();
+  if (SUCCEEDED(hr_co)) CoUninitialize();
 
   zc_gamepad_poller_t *gp = zc_gamepad_poller_create();
   if (gp) {
@@ -1930,23 +2276,78 @@ void zc_periph_print_devices(FILE *out) {
 #else
   bool printed_disp = false;
   void *xlib = dlopen("libX11.so.6", RTLD_LAZY);
+  if (!xlib) xlib = dlopen("libX11.so", RTLD_LAZY);
   if (xlib) {
     pfn_xopen_dpy_t p_open = NULL;
     pfn_xclose_dpy_t p_close = NULL;
     pfn_xdef_scr_t p_scr = NULL;
+    pfn_xroot_win_t p_root = NULL;
     pfn_xdisp_w_t p_dw = NULL;
     pfn_xdisp_h_t p_dh = NULL;
     zc_dlsym_copy(xlib, &p_open, sizeof(p_open), "XOpenDisplay");
     zc_dlsym_copy(xlib, &p_close, sizeof(p_close), "XCloseDisplay");
     zc_dlsym_copy(xlib, &p_scr, sizeof(p_scr), "XDefaultScreen");
+    zc_dlsym_copy(xlib, &p_root, sizeof(p_root), "XRootWindow");
     zc_dlsym_copy(xlib, &p_dw, sizeof(p_dw), "XDisplayWidth");
     zc_dlsym_copy(xlib, &p_dh, sizeof(p_dh), "XDisplayHeight");
     if (p_open && p_close && p_scr && p_dw && p_dh) {
       zc_x11_dpy_t *d = p_open(NULL);
       if (d) {
         int s = p_scr(d);
-        fprintf(out, "DISPLAY|0|X11 Screen %d|%dx%d|0,0\n", s, p_dw(d, s), p_dh(d, s));
-        printed_disp = true;
+        void *xrr = dlopen("libXrandr.so.2", RTLD_LAZY);
+        if (!xrr) xrr = dlopen("libXrandr.so", RTLD_LAZY);
+        if (xrr && p_root) {
+          pfn_xrr_get_res_t p_res = NULL;
+          pfn_xrr_free_res_t p_fres = NULL;
+          pfn_xrr_get_out_t p_out = NULL;
+          pfn_xrr_free_out_t p_fout = NULL;
+          pfn_xrr_get_crtc_t p_crtc = NULL;
+          pfn_xrr_free_crtc_t p_fcrtc = NULL;
+          zc_dlsym_copy(xrr, &p_res, sizeof(p_res), "XRRGetScreenResourcesCurrent");
+          if (!p_res) zc_dlsym_copy(xrr, &p_res, sizeof(p_res), "XRRGetScreenResources");
+          zc_dlsym_copy(xrr, &p_fres, sizeof(p_fres), "XRRFreeScreenResources");
+          zc_dlsym_copy(xrr, &p_out, sizeof(p_out), "XRRGetOutputInfo");
+          zc_dlsym_copy(xrr, &p_fout, sizeof(p_fout), "XRRFreeOutputInfo");
+          zc_dlsym_copy(xrr, &p_crtc, sizeof(p_crtc), "XRRGetCrtcInfo");
+          zc_dlsym_copy(xrr, &p_fcrtc, sizeof(p_fcrtc), "XRRFreeCrtcInfo");
+          if (p_res && p_fres && p_out && p_fout && p_crtc && p_fcrtc) {
+            zc_xrr_screen_res_t *res = p_res(d, p_root(d, s));
+            if (res) {
+              uint32_t mon_idx = 0U;
+              for (int oi = 0; oi < res->noutput; ++oi) {
+                zc_xrr_output_info_t *oinfo = p_out(d, res, res->outputs[oi]);
+                if (!oinfo) continue;
+                if (oinfo->connection == 0U && oinfo->crtc != 0UL) {
+                  zc_xrr_crtc_info_t *ci = p_crtc(d, res, oinfo->crtc);
+                  if (ci && ci->width > 0U && ci->height > 0U) {
+                    char mname[96];
+                    int nlen = (oinfo->name && oinfo->nameLen > 0) ? oinfo->nameLen : 0;
+                    if (nlen >= (int)sizeof(mname)) nlen = (int)sizeof(mname) - 1;
+                    if (nlen > 0) {
+                      memcpy(mname, oinfo->name, (size_t)nlen);
+                      mname[nlen] = '\0';
+                    } else {
+                      snprintf(mname, sizeof(mname), "Output-%u", (unsigned)mon_idx);
+                    }
+                    zc_sanitize_field(mname);
+                    fprintf(out, "DISPLAY|%u|%s|%ux%u|%d,%d\n",
+                            (unsigned)mon_idx, mname, ci->width, ci->height, ci->x, ci->y);
+                    mon_idx++;
+                    printed_disp = true;
+                  }
+                  if (ci) p_fcrtc(ci);
+                }
+                p_fout(oinfo);
+              }
+              p_fres(res);
+            }
+          }
+          dlclose(xrr);
+        }
+        if (!printed_disp) {
+          fprintf(out, "DISPLAY|0|X11 Screen %d|%dx%d|0,0\n", s, p_dw(d, s), p_dh(d, s));
+          printed_disp = true;
+        }
         p_close(d);
       }
     }
@@ -1998,9 +2399,7 @@ void zc_periph_print_devices(FILE *out) {
     if (fd >= 0) {
       char gname[128] = "Linux Gamepad";
       (void)ioctl(fd, JSIOCGNAME(sizeof(gname)), gname);
-      for (char *q = gname; *q; ++q) {
-        if (*q == '|' || *q == '\n' || *q == '\r') *q = ' ';
-      }
+      zc_sanitize_field(gname);
       fprintf(out, "GAMEPAD|%u|%s\n", (unsigned)i, gname);
       close(fd);
     }

@@ -26,9 +26,14 @@ set(ZCVID_DIR "" CACHE PATH "Path to zcvid repository (optional; auto-detected o
 set(ZPSYNC_DIR "" CACHE PATH "Path to zpsync repository (optional; auto-detected or auto-fetched)")
 
 # Architecture-aware SIMD flags (never force -mavx2 on ARM64 / Apple Silicon / RISC-V)
+set(ZC_SIMD "AUTO" CACHE STRING "AUTO|PORTABLE|AVX2|NEON|SCALAR")
+set_property(CACHE ZC_SIMD PROPERTY STRINGS AUTO PORTABLE AVX2 NEON SCALAR)
 set(ZC_SIMD_FLAGS "")
-if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-  set(ZC_SIMD_FLAGS "-mavx2")
+string(TOUPPER "${ZC_SIMD}" _zc_simd_upper)
+if(NOT MSVC AND (_zc_simd_upper STREQUAL "AUTO" OR _zc_simd_upper STREQUAL "AVX2"))
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(ZC_SIMD_FLAGS "-mavx2")
+  endif()
 endif()
 
 if(NOT WIN32)
@@ -119,6 +124,25 @@ zc_resolve_repo(ZCRUDP_DIR zcrudp "include/rudp_nextgen.h" "${ZCRUDP_GIT_REPO}" 
 zc_resolve_repo(ZCVID_DIR zcvid "include/zcvid_zcrudp_bridge.h" "${ZCVID_GIT_REPO}" "${ZCVID_GIT_TAG}")
 zc_resolve_repo(ZPSYNC_DIR zpsync "include/zpsync.h" "${ZPSYNC_GIT_REPO}" "${ZPSYNC_GIT_TAG}")
 
+# Optional sibling zcmath C11 headers, with bundled fallback for standalone builds
+set(ZCMATH_DIR "" CACHE PATH "Path to zcmath repository (optional; uses bundled fallback if absent)")
+set(ZCMATH_INCLUDE_DIR "")
+foreach(_zm_cand IN ITEMS
+  "${ZCMATH_DIR}"
+  "$ENV{ZCMATH_DIR}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../zcmath"
+  "${CMAKE_CURRENT_SOURCE_DIR}/deps/zcmath"
+)
+  if(NOT "${_zm_cand}" STREQUAL "" AND EXISTS "${_zm_cand}/csrc/zcvid_packed_compact.h")
+    set(ZCMATH_INCLUDE_DIR "${_zm_cand}/csrc")
+    break()
+  endif()
+endforeach()
+if("${ZCMATH_INCLUDE_DIR}" STREQUAL "")
+  set(ZCMATH_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/zcmath_vendor")
+endif()
+message(STATUS "zcstream: using zcmath headers at ${ZCMATH_INCLUDE_DIR}")
+
 set(ZCRUDP_SOURCES
   "${ZCRUDP_DIR}/src/codec.c"
   "${ZCRUDP_DIR}/src/reliability.c"
@@ -154,6 +178,7 @@ add_executable(test_video_bridge
 target_include_directories(test_video_bridge PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
   "${ZCVID_DIR}/include"
+  "${ZCMATH_INCLUDE_DIR}"
 )
 if(WIN32)
   target_link_libraries(test_video_bridge PRIVATE zcrudp_lib ws2_32)
@@ -219,6 +244,7 @@ if(EXISTS "${PYROWAVE_BUILD_DIR}/libpyrowave.a" AND NOT ZCRUDP_PORTABLE_CODEC AN
   )
   target_include_directories(zcrudp_pyrowave_bench PRIVATE
     "${ZCVID_DIR}/include"
+    "${ZCMATH_INCLUDE_DIR}"
     "${PYROWAVE_SRC_DIR}"
     "${PYROWAVE_SRC_DIR}/Granite/util"
     "${PYROWAVE_SRC_DIR}/Granite/math"
@@ -265,6 +291,71 @@ else()
 endif()
 add_test(NAME test_portable_pipeline COMMAND test_portable_pipeline)
 
+# Integrated zcmath verification & benchmark (Problem #2 arena + Brualdi-Lyapunov + U_G)
+add_executable(test_zcmath_integration
+  tests/test_zcmath_integration.c
+  src/zcrudp_video_bridge.c
+)
+target_include_directories(test_zcmath_integration PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${ZCVID_DIR}/include"
+  "${ZCMATH_INCLUDE_DIR}"
+)
+if(WIN32)
+  target_link_libraries(test_zcmath_integration PRIVATE zcrudp_lib ws2_32)
+else()
+  target_link_libraries(test_zcmath_integration PRIVATE zcrudp_lib m Threads::Threads)
+endif()
+if(MSVC)
+  target_compile_options(test_zcmath_integration PRIVATE /O2 /UNDEBUG)
+else()
+  target_compile_options(test_zcmath_integration PRIVATE -O2 -UNDEBUG -Wall -Wextra)
+endif()
+add_test(NAME test_zcmath_integration COMMAND test_zcmath_integration)
+
+# Branchless hot-path exhaustive parity & microbenchmark suite (-O3)
+add_executable(test_branchless_bench
+  tests/test_branchless_bench.c
+  src/zc_periph.c
+)
+target_include_directories(test_branchless_bench PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${ZCVID_DIR}/include"
+)
+if(WIN32)
+  target_link_libraries(test_branchless_bench PRIVATE ole32 user32)
+else()
+  target_link_libraries(test_branchless_bench PRIVATE m Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+if(MSVC)
+  target_compile_options(test_branchless_bench PRIVATE /O2 /W3 /UNDEBUG /experimental:c11atomics)
+else()
+  target_compile_options(test_branchless_bench PRIVATE -O3 -UNDEBUG -Wall -Wextra)
+endif()
+add_test(NAME test_branchless_bench COMMAND test_branchless_bench)
+
+# Experimental Hahn-Weil Causal RC integration test & multi-resolution benchmark (Tools 5, 7, 8)
+add_executable(test_zcstream_hahn_weil
+  tests/test_zcstream_hahn_weil.c
+  src/gpu_pipeline_portable.c
+  src/zc_periph.c
+)
+target_include_directories(test_zcstream_hahn_weil PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${ZCVID_DIR}/include"
+)
+if(WIN32)
+  target_link_libraries(test_zcstream_hahn_weil PRIVATE zcrudp_lib ole32 user32)
+else()
+  target_link_libraries(test_zcstream_hahn_weil PRIVATE zcrudp_lib m Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+if(MSVC)
+  target_compile_options(test_zcstream_hahn_weil PRIVATE /O2 /W3 /UNDEBUG /experimental:c11atomics)
+else()
+  target_compile_options(test_zcstream_hahn_weil PRIVATE -O2 -UNDEBUG -Wall -Wextra)
+endif()
+add_test(NAME test_zcstream_hahn_weil COMMAND test_zcstream_hahn_weil)
+
 # Peripheral I/O unit test (wire packets, scancodes, ADPCM, SPSC ring, enumeration)
 add_executable(test_periph
   tests/test_periph.c
@@ -284,6 +375,28 @@ else()
   target_compile_options(test_periph PRIVATE -O2 -UNDEBUG -Wall -Wextra)
 endif()
 add_test(NAME test_periph COMMAND test_periph)
+
+# Hardware-agnostic GPU vendor, Zero-SDK Vulkan probe, and SIMD/scalar parity test
+add_executable(test_hardware_agnostic
+  tests/test_hardware_agnostic.c
+  src/gpu_pipeline_portable.c
+  src/zc_periph.c
+)
+target_include_directories(test_hardware_agnostic PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${ZCVID_DIR}/include"
+)
+if(WIN32)
+  target_link_libraries(test_hardware_agnostic PRIVATE zcrudp_lib ole32 user32)
+else()
+  target_link_libraries(test_hardware_agnostic PRIVATE zcrudp_lib m Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+if(MSVC)
+  target_compile_options(test_hardware_agnostic PRIVATE /O2 /W3 /UNDEBUG /experimental:c11atomics)
+else()
+  target_compile_options(test_hardware_agnostic PRIVATE -O2 -UNDEBUG -Wall -Wextra ${ZC_SIMD_FLAGS})
+endif()
+add_test(NAME test_hardware_agnostic COMMAND test_hardware_agnostic)
 
 # Windows D3D11 / DXGI / MediaFoundation GPU pipeline targets
 if(WIN32 AND NOT ZCRUDP_PORTABLE_CODEC)
@@ -340,6 +453,7 @@ if(WIN32 AND NOT ZCRUDP_PORTABLE_CODEC)
   target_include_directories(zcrudp_stream_bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
     "${ZCVID_DIR}/include"
+    "${ZCMATH_INCLUDE_DIR}"
   )
 
   target_link_libraries(zcrudp_stream_bench PRIVATE
@@ -376,6 +490,7 @@ if(WIN32 AND NOT ZCRUDP_PORTABLE_CODEC)
   target_include_directories(zcrudp_zcvid_bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
     "${ZCVID_DIR}/include"
+    "${ZCMATH_INCLUDE_DIR}"
   )
 
   target_link_libraries(zcrudp_zcvid_bench PRIVATE
@@ -441,6 +556,7 @@ if(WIN32 AND NOT ZCRUDP_PORTABLE_CODEC)
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
     "${ZCVID_DIR}/include"
     "${ZPSYNC_DIR}/include"
+    "${ZCMATH_INCLUDE_DIR}"
   )
 
   target_link_libraries(zcrudp_stream PRIVATE
@@ -501,6 +617,7 @@ else()
   target_include_directories(zcrudp_zcvid_bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${ZCVID_DIR}/include"
+    "${ZCMATH_INCLUDE_DIR}"
   )
   if(WIN32)
     target_link_libraries(zcrudp_zcvid_bench PRIVATE zcrudp_lib ws2_32 winmm ole32 user32)
@@ -524,6 +641,7 @@ else()
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${ZCVID_DIR}/include"
     "${ZPSYNC_DIR}/include"
+    "${ZCMATH_INCLUDE_DIR}"
   )
   if(WIN32)
     target_link_libraries(zcrudp_stream PRIVATE zcrudp_lib zpsync_lib ws2_32 winmm ole32 user32)

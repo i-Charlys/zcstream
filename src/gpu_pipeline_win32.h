@@ -149,6 +149,28 @@ void gpu_pipeline_zcvid_hint_stats(gpu_pipeline_t *pipe, uint64_t *frames, uint6
                                      uint64_t *moved_tiles, uint64_t *static_tiles);
 
 /**
+ * Enables experimental Hahn-Weil causal rate/importance allocation (coupled
+ * Brualdi-Lyapunov tile-band budget solver + U_G spectral projection +
+ * TreeSurg Z_2 CTU pass) on non-keyframes while preserving 100% wire
+ * compatibility and bit-exact closed-loop parity. Defaults to OFF (opt-in;
+ * may raise BD-Rate by ~16-21% on synthetic/homogeneous scenes).
+ */
+void gpu_pipeline_zcvid_set_hahn_weil_rc(gpu_pipeline_t *p, bool enable);
+
+/**
+ * Retrieves cumulative Hahn-Weil rate-control telemetry since pipeline creation:
+ * processed non-keyframes, Brualdi-Lyapunov iterations, monotone Lyapunov
+ * violations (must be 0 on PSD matroids), TreeSurg parallel contraction rounds,
+ * and Tool 8 U_G inversion-free fixed-point certificates.
+ */
+void gpu_pipeline_zcvid_hahn_weil_stats(const gpu_pipeline_t *p,
+                                        uint64_t *out_frames,
+                                        uint64_t *out_brualdi_iters,
+                                        uint64_t *out_monotone_viol,
+                                        uint64_t *out_treesurg_rounds,
+                                        uint64_t *out_ug_certs);
+
+/**
  * Record words per frame this pipeline can range-decode within its share of
  * the frame period, from what decoding has cost it so far. A receiver sends
  * it to the sender, which passes it to gpu_pipeline_zcvid_set_entropy_limit
@@ -180,6 +202,37 @@ void gpu_pipeline_set_display_index(uint32_t display_idx);
 void gpu_pipeline_set_input_callback(gpu_pipeline_t *pipe, gpu_input_cb_t cb, void *userdata);
 void gpu_pipeline_set_mouse_relative(gpu_pipeline_t *pipe, bool relative);
 bool gpu_pipeline_get_mouse_relative(gpu_pipeline_t *pipe);
+void gpu_pipeline_set_fullscreen(gpu_pipeline_t *pipe, bool fullscreen);
+
+typedef enum {
+  ZC_HOTKEY_TOGGLE_HUD = 1,
+  ZC_HOTKEY_REQUEST_RESYNC = 2,
+  ZC_HOTKEY_TOGGLE_MUTE = 3,
+  ZC_HOTKEY_SWITCH_DISPLAY = 4
+} gpu_hotkey_action_t;
+
+typedef void (*gpu_hotkey_cb_t)(gpu_hotkey_action_t action, uint32_t arg, void *userdata);
+
+typedef struct {
+  double fps;
+  double mbps;
+  double rtt_ms;
+  double dec_us;
+  uint64_t fec_recovered;
+  uint64_t frames_dropped;
+  bool e2e_encrypted;
+  bool mouse_locked;
+  bool audio_muted;
+  uint32_t width;
+  uint32_t height;
+  char codec_name[16];
+} gpu_hud_stats_t;
+
+void gpu_pipeline_set_hotkey_callback(gpu_pipeline_t *pipe, gpu_hotkey_cb_t cb, void *userdata);
+void gpu_pipeline_set_hud_visible(gpu_pipeline_t *pipe, bool visible);
+bool gpu_pipeline_get_hud_visible(gpu_pipeline_t *pipe);
+void gpu_pipeline_set_hud_stats(gpu_pipeline_t *pipe, const gpu_hud_stats_t *stats);
+int gpu_pipeline_switch_display(gpu_pipeline_t *pipe, uint32_t display_idx);
 
 /** Optional FILE* for mirroring GPU pipeline error logs to a log file. */
 void gpu_pipeline_set_log_file(void *stdio_file);

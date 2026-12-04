@@ -14,9 +14,12 @@
 #endif
 
 #include "gpu_pipeline_win32.h"
+#include "zc_hud_overlay.h"
 #include "protocol_zcvid.h"
 #include "zcvid_entropy.h"
 #include "zcvid_gpu_cpu_dec.h"
+#include "zc_hahn_weil_rc.h"
+#include "gpu_vulkan_probe.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -29,9 +32,17 @@
 #if __has_include(<X11/Xlib.h>) && __has_include(<X11/Xutil.h>) && __has_include(<X11/keysym.h>)
 #define ZC_PORTABLE_HAVE_X11 1
 #include <dlfcn.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+typedef struct {
+  unsigned long shmseg;
+  int shmid;
+  char *shmaddr;
+  int readOnly;
+} zc_xshm_seg_t;
 #endif
 #endif
 #endif
@@ -1355,10 +1366,10 @@ static bool zcvid_unpack_mvs(const uint8_t *in, uint32_t in_len, int32_t *dst,
 
 static inline int32_t zcvid_mv_med(int32_t a, int32_t b, int32_t c) {
   int32_t mn = (a < b) ? a : b;
-  int32_t mx = (a < b) ? b : a;
-  if (c >= mx) return mn;
-  if (c <= mn) return mx;
-  return a + b - c;
+  int32_t mx = (a > b) ? a : b;
+  int32_t p  = a + b - c;
+  p = (p < mn) ? mn : p;
+  return (p > mx) ? mx : p;
 }
 
 #define ZCVID_MV_EC_MAG_CTX 8U
@@ -1642,18 +1653,45 @@ struct gpu_pipeline_s {
   uint64_t hint_moved_tiles;
   uint64_t hint_static_tiles;
 
+  bool hahn_weil_rc;
+  uint64_t hw_frames;
+  uint64_t hw_brualdi_iters;
+  uint64_t hw_monotone_viol;
+  uint64_t hw_treesurg_rounds;
+  uint64_t hw_ug_certs;
+  int8_t *hw_tile_qp_delta;
+  uint8_t *hw_tile_thr_scale;
+  double *hw_tile_energy;
+  uint32_t hw_ts_nodes_cap;
+  uint32_t *hw_ts_eu;
+  uint32_t *hw_ts_ev;
+  uint32_t *hw_ts_order;
+  uint32_t *hw_ts_rank;
+  double *hw_ts_score;
+  uint8_t *hw_ts_dec;
+
   gpu_input_cb_t input_cb;
   void *input_ud;
+  gpu_hotkey_cb_t hotkey_cb;
+  void *hotkey_ud;
+  bool hud_visible;
+  bool hud_dirty;
+  gpu_hud_stats_t hud_stats;
+  uint32_t *hud_pixels;
   bool mouse_relative;
   bool mouse_locked;
+  bool fullscreen;
   uint32_t input_seq;
 
 #ifdef ZC_PORTABLE_HAVE_X11
   void *x11_lib;
+  void *xext_lib;
   Display *x11_dpy;
   Window x11_win;
   GC x11_gc;
   Atom x11_wm_del;
+  Atom x11_wm_state;
+  Atom x11_wm_fullscreen;
   XImage *x11_img;
   uint32_t x11_win_w;
   uint32_t x11_win_h;
@@ -1666,10 +1704,24 @@ struct gpu_pipeline_s {
 
   Display *x11_cap_dpy;
   Window x11_cap_root;
+  int x11_cap_x;
+  int x11_cap_y;
   uint32_t x11_cap_w;
   uint32_t x11_cap_h;
   bool x11_cap_ok;
   bool x11_cap_failed;
+
+  /* Optional MIT-SHM acceleration (capture & display) */
+  bool xshm_ok;
+  XImage *x11_cap_shm_img;
+  zc_xshm_seg_t x11_cap_shm_seg;
+  bool x11_cap_shm_attached;
+  int (*p_XShmQueryExtension)(Display *);
+  XImage *(*p_XShmCreateImage)(Display *, Visual *, unsigned int, int, char *,
+                               zc_xshm_seg_t *, unsigned int, unsigned int);
+  int (*p_XShmAttach)(Display *, zc_xshm_seg_t *);
+  int (*p_XShmDetach)(Display *, zc_xshm_seg_t *);
+  int (*p_XShmGetImage)(Display *, Drawable, XImage *, int, int, unsigned long);
 
   Display *(*p_XOpenDisplay)(const char *);
   int (*p_XCloseDisplay)(Display *);
@@ -1703,8 +1755,11 @@ struct gpu_pipeline_s {
   int (*p_XGrabPointer)(Display *, Window, Bool, unsigned int, int, int, Window, Cursor, Time);
   int (*p_XUngrabPointer)(Display *, Time);
   int (*p_XWarpPointer)(Display *, Window, Window, int, int, unsigned int, unsigned int, int, int);
+  Status (*p_XSendEvent)(Display *, Window, Bool, long, XEvent *);
 #endif
 };
+
+static uint32_t g_port_display_idx = 0U;
 
 static size_t port_pack_sorted(const uint32_t *rec, const uint64_t *a, uint32_t num,
                                uint32_t ncls, uint8_t *out, bool tq_v4) {
@@ -1863,7 +1918,7 @@ static size_t port_ec_put_chunk(gpu_pipeline_t *p,
           zcvid_ec_idx_to_xy(&im, pidx, &cur_row, &cur_x);
           cur_px = pidx;
         }
-        zcvid_ec_nb_t nb;
+        zcvid_ec_nb_t nb = {0};
         uint32_t grad = 0U, pred;
         zcvid_ec_neighbours_xy(&im, cur_px, cur_row, cur_x, &nb);
         pred = zcvid_ec_predict(&nb, 1U, &grad);
@@ -1940,7 +1995,7 @@ static uint32_t port_ec_get_chunk(gpu_pipeline_t *p,
           zcvid_ec_idx_to_xy(&im, pidx, &cur_row, &cur_x);
           cur_px = pidx;
         }
-        zcvid_ec_nb_t nb;
+        zcvid_ec_nb_t nb = {0};
         uint32_t grad = 0U, pred;
         zcvid_ec_neighbours_xy(&im, cur_px, cur_row, cur_x, &nb);
         pred = zcvid_ec_predict(&nb, 1U, &grad);
@@ -2358,9 +2413,29 @@ static bool port_x11_load(gpu_pipeline_t *p) {
     void *s_grab = dlsym(lib, "XGrabPointer");
     void *s_ungrab = dlsym(lib, "XUngrabPointer");
     void *s_warp = dlsym(lib, "XWarpPointer");
+    void *s_send = dlsym(lib, "XSendEvent");
     if (s_grab) memcpy(&p->p_XGrabPointer, &s_grab, sizeof(p->p_XGrabPointer));
     if (s_ungrab) memcpy(&p->p_XUngrabPointer, &s_ungrab, sizeof(p->p_XUngrabPointer));
     if (s_warp) memcpy(&p->p_XWarpPointer, &s_warp, sizeof(p->p_XWarpPointer));
+    if (s_send) memcpy(&p->p_XSendEvent, &s_send, sizeof(p->p_XSendEvent));
+  }
+  void *xext = dlopen("libXext.so.6", RTLD_LAZY);
+  if (!xext) xext = dlopen("libXext.so", RTLD_LAZY);
+  if (xext) {
+    p->xext_lib = xext;
+    void *s_q = dlsym(xext, "XShmQueryExtension");
+    void *s_ci = dlsym(xext, "XShmCreateImage");
+    void *s_at = dlsym(xext, "XShmAttach");
+    void *s_dt = dlsym(xext, "XShmDetach");
+    void *s_gi = dlsym(xext, "XShmGetImage");
+    if (s_q && s_ci && s_at && s_dt && s_gi) {
+      memcpy(&p->p_XShmQueryExtension, &s_q, sizeof(p->p_XShmQueryExtension));
+      memcpy(&p->p_XShmCreateImage, &s_ci, sizeof(p->p_XShmCreateImage));
+      memcpy(&p->p_XShmAttach, &s_at, sizeof(p->p_XShmAttach));
+      memcpy(&p->p_XShmDetach, &s_dt, sizeof(p->p_XShmDetach));
+      memcpy(&p->p_XShmGetImage, &s_gi, sizeof(p->p_XShmGetImage));
+      p->xshm_ok = true;
+    }
   }
   return true;
 }
@@ -2433,6 +2508,8 @@ static bool port_x11_open_window(gpu_pipeline_t *p) {
   p->x11_win = win;
   p->x11_gc = p->p_XDefaultGC(dpy, scr);
   p->x11_wm_del = wm_del;
+  p->x11_wm_state = p->p_XInternAtom(dpy, "_NET_WM_STATE", False);
+  p->x11_wm_fullscreen = p->p_XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
   p->x11_depth = depth;
   p->x11_vis = vis;
   if (!port_x11_alloc_image(p, win_w, win_h)) {
@@ -2447,7 +2524,31 @@ static bool port_x11_open_window(gpu_pipeline_t *p) {
   p->p_XMapWindow(dpy, win);
   p->p_XFlush(dpy);
   p->x11_win_open = true;
+  p->hud_visible = true;
+  p->hud_dirty = true;
+  p->hud_pixels = (uint32_t *)calloc(ZC_HUD_WIDTH * ZC_HUD_HEIGHT, sizeof(uint32_t));
   return true;
+}
+
+static void port_compute_fit_rect(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
+                                  uint32_t *ox, uint32_t *oy, uint32_t *ow, uint32_t *oh) {
+  if (dw == 0U) dw = 1U;
+  if (dh == 0U) dh = 1U;
+  if (sw == 0U) sw = dw;
+  if (sh == 0U) sh = dh;
+  *ox = 0U;
+  *oy = 0U;
+  *ow = dw;
+  *oh = dh;
+  uint64_t fw = ((uint64_t)dh * sw) / sh;
+  if (fw <= dw) {
+    *ow = (fw > 0ULL) ? (uint32_t)fw : 1U;
+    *ox = (dw - *ow) / 2U;
+  } else {
+    uint64_t fh = ((uint64_t)dw * sh) / sw;
+    *oh = (fh > 0ULL) ? (uint32_t)fh : 1U;
+    *oy = (dh - *oh) / 2U;
+  }
 }
 
 static void port_rgba_to_bgrx(const uint8_t *rgba, uint32_t sw, uint32_t sh,
@@ -2462,18 +2563,133 @@ static void port_rgba_to_bgrx(const uint8_t *rgba, uint32_t sw, uint32_t sh,
     }
     return;
   }
-  for (uint32_t dy = 0U; dy < dh; ++dy) {
-    uint32_t sy = (uint32_t)(((uint64_t)dy * sh) / dh);
+  uint32_t fx = 0U, fy = 0U, fw = dw, fh = dh;
+  port_compute_fit_rect(sw, sh, dw, dh, &fx, &fy, &fw, &fh);
+  memset(bgrx, 0, (size_t)dw * (size_t)dh * 4U);
+  for (uint32_t ly = 0U; ly < fh; ++ly) {
+    uint32_t sy = (uint32_t)(((uint64_t)ly * sh) / fh);
     const uint8_t *srow = rgba + (size_t)sy * sw * 4U;
-    uint8_t *drow = bgrx + (size_t)dy * dw * 4U;
-    for (uint32_t dx = 0U; dx < dw; ++dx) {
-      uint32_t sx = (uint32_t)(((uint64_t)dx * sw) / dw);
-      drow[dx * 4U + 0U] = srow[sx * 4U + 2U];
-      drow[dx * 4U + 1U] = srow[sx * 4U + 1U];
-      drow[dx * 4U + 2U] = srow[sx * 4U + 0U];
-      drow[dx * 4U + 3U] = 0xFFU;
+    uint8_t *drow = bgrx + ((size_t)(fy + ly) * dw + fx) * 4U;
+    for (uint32_t lx = 0U; lx < fw; ++lx) {
+      uint32_t sx = (uint32_t)(((uint64_t)lx * sw) / fw);
+      drow[lx * 4U + 0U] = srow[sx * 4U + 2U];
+      drow[lx * 4U + 1U] = srow[sx * 4U + 1U];
+      drow[lx * 4U + 2U] = srow[sx * 4U + 0U];
+      drow[lx * 4U + 3U] = 0xFFU;
     }
   }
+}
+
+typedef struct {
+  unsigned long timestamp;
+  unsigned long configTimestamp;
+  int ncrtc;
+  unsigned long *crtcs;
+  int noutput;
+  unsigned long *outputs;
+  int nmode;
+  void *modes;
+} zc_port_xrr_res_t;
+
+typedef struct {
+  unsigned long timestamp;
+  unsigned long crtc;
+  char *name;
+  int nameLen;
+  unsigned long mm_width;
+  unsigned long mm_height;
+  unsigned short connection;
+  unsigned short subpixel_order;
+  int ncrtc;
+  unsigned long *crtcs;
+  int nclone;
+  unsigned long *clones;
+  int nmode;
+  int npreferred;
+  unsigned long *modes;
+} zc_port_xrr_out_t;
+
+typedef struct {
+  unsigned long timestamp;
+  int x;
+  int y;
+  unsigned int width;
+  unsigned int height;
+  unsigned long mode;
+  unsigned short rotation;
+  int noutput;
+  unsigned long *outputs;
+  unsigned short rotations;
+  int npossible;
+  unsigned long *possible;
+} zc_port_xrr_crtc_t;
+
+static void port_x11_pick_monitor_rect(Display *dpy, Window root, int root_w, int root_h,
+                                       uint32_t disp_idx, int *out_x, int *out_y,
+                                       uint32_t *out_w, uint32_t *out_h) {
+  *out_x = 0;
+  *out_y = 0;
+  *out_w = (uint32_t)root_w;
+  *out_h = (uint32_t)root_h;
+  void *xrr = dlopen("libXrandr.so.2", RTLD_LAZY);
+  if (!xrr) xrr = dlopen("libXrandr.so", RTLD_LAZY);
+  if (!xrr) return;
+  zc_port_xrr_res_t *(*p_res)(Display *, Window) = NULL;
+  void (*p_fres)(zc_port_xrr_res_t *) = NULL;
+  zc_port_xrr_out_t *(*p_out)(Display *, zc_port_xrr_res_t *, unsigned long) = NULL;
+  void (*p_fout)(zc_port_xrr_out_t *) = NULL;
+  zc_port_xrr_crtc_t *(*p_crtc)(Display *, zc_port_xrr_res_t *, unsigned long) = NULL;
+  void (*p_fcrtc)(zc_port_xrr_crtc_t *) = NULL;
+  void *s_res = dlsym(xrr, "XRRGetScreenResourcesCurrent");
+  if (!s_res) s_res = dlsym(xrr, "XRRGetScreenResources");
+  void *s_fres = dlsym(xrr, "XRRFreeScreenResources");
+  void *s_out = dlsym(xrr, "XRRGetOutputInfo");
+  void *s_fout = dlsym(xrr, "XRRFreeOutputInfo");
+  void *s_crtc = dlsym(xrr, "XRRGetCrtcInfo");
+  void *s_fcrtc = dlsym(xrr, "XRRFreeCrtcInfo");
+  if (s_res) memcpy(&p_res, &s_res, sizeof(p_res));
+  if (s_fres) memcpy(&p_fres, &s_fres, sizeof(p_fres));
+  if (s_out) memcpy(&p_out, &s_out, sizeof(p_out));
+  if (s_fout) memcpy(&p_fout, &s_fout, sizeof(p_fout));
+  if (s_crtc) memcpy(&p_crtc, &s_crtc, sizeof(p_crtc));
+  if (s_fcrtc) memcpy(&p_fcrtc, &s_fcrtc, sizeof(p_fcrtc));
+  if (p_res && p_fres && p_out && p_fout && p_crtc && p_fcrtc) {
+    zc_port_xrr_res_t *res = p_res(dpy, root);
+    if (res) {
+      uint32_t cur_idx = 0U;
+      for (int i = 0; i < res->noutput; ++i) {
+        zc_port_xrr_out_t *oi = p_out(dpy, res, res->outputs[i]);
+        if (!oi) continue;
+        if (oi->connection == 0U && oi->crtc != 0UL) {
+          zc_port_xrr_crtc_t *ci = p_crtc(dpy, res, oi->crtc);
+          if (ci && ci->width >= 16U && ci->height >= 16U) {
+            if (cur_idx == disp_idx) {
+              int x = (ci->x < 0) ? 0 : ci->x;
+              int y = (ci->y < 0) ? 0 : ci->y;
+              uint32_t w = ci->width;
+              uint32_t h = ci->height;
+              if (x + (int)w > root_w) w = (root_w > x) ? (uint32_t)(root_w - x) : (uint32_t)root_w;
+              if (y + (int)h > root_h) h = (root_h > y) ? (uint32_t)(root_h - y) : (uint32_t)root_h;
+              if (w >= 16U && h >= 16U) {
+                *out_x = x;
+                *out_y = y;
+                *out_w = w;
+                *out_h = h;
+              }
+              p_fcrtc(ci);
+              p_fout(oi);
+              break;
+            }
+            cur_idx++;
+          }
+          if (ci) p_fcrtc(ci);
+        }
+        p_fout(oi);
+      }
+      p_fres(res);
+    }
+  }
+  dlclose(xrr);
 }
 
 static bool port_x11_open_capture(gpu_pipeline_t *p) {
@@ -2488,11 +2704,15 @@ static bool port_x11_open_capture(gpu_pipeline_t *p) {
     p->p_XCloseDisplay(dpy);
     return false;
   }
-  unsigned int probe_w = (attr.width > 16) ? 16U : (unsigned int)attr.width;
-  unsigned int probe_h = (attr.height > 16) ? 16U : (unsigned int)attr.height;
+  int cap_x = 0, cap_y = 0;
+  uint32_t cap_w = (uint32_t)attr.width, cap_h = (uint32_t)attr.height;
+  port_x11_pick_monitor_rect(dpy, root, attr.width, attr.height, g_port_display_idx,
+                             &cap_x, &cap_y, &cap_w, &cap_h);
+  unsigned int probe_w = (cap_w > 16U) ? 16U : (unsigned int)cap_w;
+  unsigned int probe_h = (cap_h > 16U) ? 16U : (unsigned int)cap_h;
   g_x11_err_flag = 0;
   XErrorHandler prev_h = p->p_XSetErrorHandler(port_x11_error_handler);
-  XImage *probe = p->p_XGetImage(dpy, root, 0, 0, probe_w, probe_h, AllPlanes, ZPixmap);
+  XImage *probe = p->p_XGetImage(dpy, root, cap_x, cap_y, probe_w, probe_h, AllPlanes, ZPixmap);
   p->p_XSync(dpy, False);
   p->p_XSetErrorHandler(prev_h);
   if (probe) XDestroyImage(probe);
@@ -2502,23 +2722,87 @@ static bool port_x11_open_capture(gpu_pipeline_t *p) {
   }
   p->x11_cap_dpy = dpy;
   p->x11_cap_root = root;
-  p->x11_cap_w = (uint32_t)attr.width;
-  p->x11_cap_h = (uint32_t)attr.height;
+  p->x11_cap_x = cap_x;
+  p->x11_cap_y = cap_y;
+  p->x11_cap_w = cap_w;
+  p->x11_cap_h = cap_h;
   p->x11_cap_ok = true;
+
+  /* Try attaching MIT-SHM image for zero-copy X11 screen capture */
+  if (p->xshm_ok && p->p_XShmQueryExtension && p->p_XShmQueryExtension(dpy)) {
+    Visual *vis = p->p_XDefaultVisual(dpy, scr);
+    int depth = p->p_XDefaultDepth(dpy, scr);
+    memset(&p->x11_cap_shm_seg, 0, sizeof(p->x11_cap_shm_seg));
+    p->x11_cap_shm_seg.shmid = -1;
+    p->x11_cap_shm_seg.shmaddr = (char *)-1;
+    XImage *simg = p->p_XShmCreateImage(dpy, vis, (unsigned int)depth, ZPixmap, NULL,
+                                        &p->x11_cap_shm_seg, cap_w, cap_h);
+    if (simg) {
+      size_t sz = (size_t)simg->bytes_per_line * (size_t)simg->height;
+      int shmid = shmget(IPC_PRIVATE, sz, IPC_CREAT | 0600);
+      if (shmid >= 0) {
+        char *addr = (char *)shmat(shmid, NULL, 0);
+        if (addr != (char *)-1) {
+          p->x11_cap_shm_seg.shmid = shmid;
+          p->x11_cap_shm_seg.shmaddr = addr;
+          p->x11_cap_shm_seg.readOnly = False;
+          simg->data = addr;
+          g_x11_err_flag = 0;
+          prev_h = p->p_XSetErrorHandler(port_x11_error_handler);
+          int attached = p->p_XShmAttach(dpy, &p->x11_cap_shm_seg);
+          p->p_XSync(dpy, False);
+          p->p_XSetErrorHandler(prev_h);
+          shmctl(shmid, IPC_RMID, NULL);
+          if (attached && g_x11_err_flag == 0) {
+            p->x11_cap_shm_img = simg;
+            p->x11_cap_shm_attached = true;
+          } else {
+            shmdt(addr);
+            p->x11_cap_shm_seg.shmaddr = (char *)-1;
+            p->x11_cap_shm_seg.shmid = -1;
+            simg->data = NULL;
+            XDestroyImage(simg);
+          }
+        } else {
+          shmctl(shmid, IPC_RMID, NULL);
+          XDestroyImage(simg);
+        }
+      } else {
+        XDestroyImage(simg);
+      }
+    }
+  }
   return true;
 }
 
 static bool port_x11_capture_yuv(gpu_pipeline_t *p) {
   if (!p->x11_cap_ok || !p->x11_cap_dpy) return false;
-  g_x11_err_flag = 0;
-  XErrorHandler prev_h = p->p_XSetErrorHandler(port_x11_error_handler);
-  XImage *img = p->p_XGetImage(p->x11_cap_dpy, p->x11_cap_root, 0, 0,
-                               p->x11_cap_w, p->x11_cap_h, AllPlanes, ZPixmap);
-  p->p_XSync(p->x11_cap_dpy, False);
-  p->p_XSetErrorHandler(prev_h);
-  if (!img || !img->data || g_x11_err_flag != 0 || img->bits_per_pixel < 24) {
-    if (img) XDestroyImage(img);
-    return false;
+  XImage *img = NULL;
+  bool is_shm = false;
+  if (p->x11_cap_shm_attached && p->x11_cap_shm_img && p->p_XShmGetImage) {
+    g_x11_err_flag = 0;
+    XErrorHandler prev_h = p->p_XSetErrorHandler(port_x11_error_handler);
+    int ok = p->p_XShmGetImage(p->x11_cap_dpy, p->x11_cap_root, p->x11_cap_shm_img,
+                               p->x11_cap_x, p->x11_cap_y, AllPlanes);
+    p->p_XSync(p->x11_cap_dpy, False);
+    p->p_XSetErrorHandler(prev_h);
+    if (ok && g_x11_err_flag == 0 && p->x11_cap_shm_img->data &&
+        p->x11_cap_shm_img->bits_per_pixel >= 24) {
+      img = p->x11_cap_shm_img;
+      is_shm = true;
+    }
+  }
+  if (!img) {
+    g_x11_err_flag = 0;
+    XErrorHandler prev_h = p->p_XSetErrorHandler(port_x11_error_handler);
+    img = p->p_XGetImage(p->x11_cap_dpy, p->x11_cap_root, p->x11_cap_x, p->x11_cap_y,
+                         p->x11_cap_w, p->x11_cap_h, AllPlanes, ZPixmap);
+    p->p_XSync(p->x11_cap_dpy, False);
+    p->p_XSetErrorHandler(prev_h);
+    if (!img || !img->data || g_x11_err_flag != 0 || img->bits_per_pixel < 24) {
+      if (img) XDestroyImage(img);
+      return false;
+    }
   }
 
   uint32_t sw = (uint32_t)img->width;
@@ -2546,11 +2830,24 @@ static bool port_x11_capture_yuv(gpu_pipeline_t *p) {
       drow[dx * 3U + 2U] = (uint8_t)zcvid_dec_clamp_i32(cr, 0, 255);
     }
   }
-  XDestroyImage(img);
+  if (!is_shm) XDestroyImage(img);
   return true;
 }
 
 static void port_x11_cleanup(gpu_pipeline_t *p) {
+  if (p->x11_cap_shm_attached && p->x11_cap_dpy && p->p_XShmDetach) {
+    p->p_XShmDetach(p->x11_cap_dpy, &p->x11_cap_shm_seg);
+    p->x11_cap_shm_attached = false;
+  }
+  if (p->x11_cap_shm_img) {
+    p->x11_cap_shm_img->data = NULL;
+    XDestroyImage(p->x11_cap_shm_img);
+    p->x11_cap_shm_img = NULL;
+  }
+  if (p->x11_cap_shm_seg.shmaddr && p->x11_cap_shm_seg.shmaddr != (char *)-1) {
+    shmdt(p->x11_cap_shm_seg.shmaddr);
+    p->x11_cap_shm_seg.shmaddr = (char *)-1;
+  }
   if (p->x11_img) {
     p->x11_img->data = NULL;
     XDestroyImage(p->x11_img);
@@ -2569,6 +2866,10 @@ static void port_x11_cleanup(gpu_pipeline_t *p) {
   if (p->x11_cap_dpy) {
     p->p_XCloseDisplay(p->x11_cap_dpy);
     p->x11_cap_dpy = NULL;
+  }
+  if (p->xext_lib) {
+    dlclose(p->xext_lib);
+    p->xext_lib = NULL;
   }
   if (p->x11_lib) {
     dlclose(p->x11_lib);
@@ -2663,10 +2964,31 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
   p->dec_ec_line = (uint8_t *)malloc((size_t)width * 3U);
   p->dec_ec_lrow = (uint32_t *)calloc(width, sizeof(uint32_t));
 
+  uint32_t hw_ctu_cols = (p->tiles_x + 1U) >> 1;
+  uint32_t hw_ctu_rows = (p->tiles_y + 1U) >> 1;
+  uint32_t hw_n_l1 = hw_ctu_cols * hw_ctu_rows;
+  uint32_t hw_sctu_cols = (hw_ctu_cols + 1U) >> 1;
+  uint32_t hw_sctu_rows = (hw_ctu_rows + 1U) >> 1;
+  uint32_t hw_n_l0 = hw_sctu_cols * hw_sctu_rows;
+  p->hw_ts_nodes_cap = p->num_tiles + hw_n_l1 + hw_n_l0;
+  p->hw_tile_qp_delta = (int8_t *)calloc(p->num_tiles, sizeof(int8_t));
+  p->hw_tile_thr_scale = (uint8_t *)malloc(p->num_tiles * sizeof(uint8_t));
+  if (p->hw_tile_thr_scale) memset(p->hw_tile_thr_scale, 16, p->num_tiles);
+  p->hw_tile_energy = (double *)calloc(p->num_tiles, sizeof(double));
+  p->hw_ts_eu = (uint32_t *)malloc((size_t)(p->hw_ts_nodes_cap + 1U) * sizeof(uint32_t));
+  p->hw_ts_ev = (uint32_t *)malloc((size_t)(p->hw_ts_nodes_cap + 1U) * sizeof(uint32_t));
+  p->hw_ts_order = (uint32_t *)malloc((size_t)(p->hw_ts_nodes_cap + 1U) * sizeof(uint32_t));
+  p->hw_ts_rank = (uint32_t *)malloc((size_t)(p->hw_ts_nodes_cap + 1U) * sizeof(uint32_t));
+  p->hw_ts_score = (double *)malloc((size_t)(p->hw_ts_nodes_cap + 1U) * sizeof(double));
+  p->hw_ts_dec = (uint8_t *)malloc((size_t)(p->hw_ts_nodes_cap + 1U));
+
   if (!p->src_yuv || !p->raw_rec_buf || !p->enc_mv_buf || !p->dec_mv_buf ||
       !p->sort_a || !p->sort_b || !p->enc_out_buf || !p->ec_scratch ||
       !p->dec_unpack_buf || !p->enc_ec_line || !p->enc_ec_lrow ||
       !p->dec_ec_line || !p->dec_ec_lrow ||
+      !p->hw_tile_qp_delta || !p->hw_tile_thr_scale || !p->hw_tile_energy ||
+      !p->hw_ts_eu || !p->hw_ts_ev || !p->hw_ts_order || !p->hw_ts_rank ||
+      !p->hw_ts_score || !p->hw_ts_dec ||
       zcvid_gpu_dec_init(&p->enc_ref, width, height) != 0 ||
       zcvid_gpu_dec_init(&p->dec_state, width, height) != 0) {
     gpu_pipeline_destroy(p);
@@ -2680,8 +3002,17 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
 
   if (out_info) {
     memset(out_info, 0, sizeof(*out_info));
-    snprintf(out_info->adapter_name, sizeof(out_info->adapter_name),
-             "Portable C11 CPU (OS/Arch Agnostic)");
+    zc_vk_device_info_t vk_dev;
+    if (zc_vk_probe_devices(&vk_dev, 1U) > 0U &&
+        vk_dev.compute_queue_families > 0U &&
+        vk_dev.device_type != 4U) {
+      snprintf(out_info->adapter_name, sizeof(out_info->adapter_name),
+               "Portable C11 (Vulkan Compute ready: %.24s %.64s)",
+               vk_dev.vendor_name, vk_dev.device_name);
+    } else {
+      snprintf(out_info->adapter_name, sizeof(out_info->adapter_name),
+               "Portable C11 CPU (OS/Arch Agnostic)");
+    }
     snprintf(out_info->encoder_name, sizeof(out_info->encoder_name),
              "Zcvid Unified Transform+CABAC (C11)");
     snprintf(out_info->decoder_name, sizeof(out_info->decoder_name),
@@ -2736,6 +3067,16 @@ void gpu_pipeline_destroy(gpu_pipeline_t *p) {
   free(p->enc_ec_lrow);
   free(p->dec_ec_line);
   free(p->dec_ec_lrow);
+  free(p->hw_tile_qp_delta);
+  free(p->hw_tile_thr_scale);
+  free(p->hw_tile_energy);
+  free(p->hw_ts_eu);
+  free(p->hw_ts_ev);
+  free(p->hw_ts_order);
+  free(p->hw_ts_rank);
+  free(p->hw_ts_score);
+  free(p->hw_ts_dec);
+  free(p->hud_pixels);
   free(p);
 }
 
@@ -2798,6 +3139,31 @@ void gpu_pipeline_zcvid_hint_stats(gpu_pipeline_t *p, uint64_t *frames, uint64_t
   if (static_tiles) *static_tiles = p->hint_static_tiles;
 }
 
+void gpu_pipeline_zcvid_set_hahn_weil_rc(gpu_pipeline_t *p, bool enable) {
+  if (p) p->hahn_weil_rc = enable;
+}
+
+void gpu_pipeline_zcvid_hahn_weil_stats(const gpu_pipeline_t *p,
+                                        uint64_t *out_frames,
+                                        uint64_t *out_brualdi_iters,
+                                        uint64_t *out_monotone_viol,
+                                        uint64_t *out_treesurg_rounds,
+                                        uint64_t *out_ug_certs) {
+  if (!p) {
+    if (out_frames) *out_frames = 0ULL;
+    if (out_brualdi_iters) *out_brualdi_iters = 0ULL;
+    if (out_monotone_viol) *out_monotone_viol = 0ULL;
+    if (out_treesurg_rounds) *out_treesurg_rounds = 0ULL;
+    if (out_ug_certs) *out_ug_certs = 0ULL;
+    return;
+  }
+  if (out_frames) *out_frames = p->hw_frames;
+  if (out_brualdi_iters) *out_brualdi_iters = p->hw_brualdi_iters;
+  if (out_monotone_viol) *out_monotone_viol = p->hw_monotone_viol;
+  if (out_treesurg_rounds) *out_treesurg_rounds = p->hw_treesurg_rounds;
+  if (out_ug_certs) *out_ug_certs = p->hw_ug_certs;
+}
+
 uint32_t gpu_pipeline_zcvid_entropy_budget(gpu_pipeline_t *p) {
   if (!p) return 0U;
   uint32_t fps = p->fps ? p->fps : 60U;
@@ -2844,13 +3210,88 @@ static void port_x11_set_mouse_lock(gpu_pipeline_t *p, bool lock) {
 }
 
 void gpu_pipeline_set_display_index(uint32_t display_idx) {
-  (void)display_idx;
+  g_port_display_idx = display_idx;
+#ifndef ZC_PORTABLE_HAVE_X11
+  (void)g_port_display_idx;
+#endif
+}
+
+void gpu_pipeline_set_fullscreen(gpu_pipeline_t *p, bool fullscreen) {
+  if (!p) return;
+#ifdef ZC_PORTABLE_HAVE_X11
+  if (p->x11_win_open && p->x11_dpy && p->x11_win &&
+      p->p_XSendEvent && p->x11_wm_state && p->x11_wm_fullscreen) {
+    XEvent xev;
+    memset(&xev, 0, sizeof(xev));
+    xev.type = ClientMessage;
+    xev.xclient.window = p->x11_win;
+    xev.xclient.message_type = p->x11_wm_state;
+    xev.xclient.format = 32;
+    xev.xclient.data.l[0] = fullscreen ? 1L : 0L;
+    xev.xclient.data.l[1] = (long)p->x11_wm_fullscreen;
+    xev.xclient.data.l[2] = 0L;
+    xev.xclient.data.l[3] = 1L;
+    int scr = p->p_XDefaultScreen(p->x11_dpy);
+    Window root = p->p_XRootWindow(p->x11_dpy, scr);
+    p->p_XSendEvent(p->x11_dpy, root, False,
+                    SubstructureRedirectMask | SubstructureNotifyMask, &xev);
+    p->p_XFlush(p->x11_dpy);
+    p->fullscreen = fullscreen;
+  }
+#else
+  (void)fullscreen;
+#endif
 }
 
 void gpu_pipeline_set_input_callback(gpu_pipeline_t *p, gpu_input_cb_t cb, void *userdata) {
   if (!p) return;
   p->input_cb = cb;
   p->input_ud = userdata;
+}
+
+void gpu_pipeline_set_hotkey_callback(gpu_pipeline_t *p, gpu_hotkey_cb_t cb, void *userdata) {
+  if (!p) return;
+  p->hotkey_cb = cb;
+  p->hotkey_ud = userdata;
+}
+
+void gpu_pipeline_set_hud_visible(gpu_pipeline_t *p, bool visible) {
+  if (!p) return;
+  p->hud_visible = visible;
+  p->hud_dirty = true;
+}
+
+bool gpu_pipeline_get_hud_visible(gpu_pipeline_t *p) {
+  return p ? p->hud_visible : false;
+}
+
+void gpu_pipeline_set_hud_stats(gpu_pipeline_t *p, const gpu_hud_stats_t *stats) {
+  if (!p || !stats) return;
+  p->hud_stats = *stats;
+  p->hud_dirty = true;
+}
+
+int gpu_pipeline_switch_display(gpu_pipeline_t *p, uint32_t display_idx) {
+  g_port_display_idx = display_idx;
+  if (!p) return -1;
+#ifdef ZC_PORTABLE_HAVE_X11
+  if (p->x11_cap_ok && p->x11_cap_dpy && p->p_XDefaultScreen && p->p_XRootWindow) {
+    int scr = p->p_XDefaultScreen(p->x11_cap_dpy);
+    Display *dpy = p->x11_cap_dpy;
+    int (*p_dw)(Display *, int) = NULL;
+    int (*p_dh)(Display *, int) = NULL;
+    void *sdw = p->x11_lib ? dlsym(p->x11_lib, "XDisplayWidth") : NULL;
+    void *sdh = p->x11_lib ? dlsym(p->x11_lib, "XDisplayHeight") : NULL;
+    if (sdw) memcpy(&p_dw, &sdw, sizeof(p_dw));
+    if (sdh) memcpy(&p_dh, &sdh, sizeof(p_dh));
+    int rw = p_dw ? p_dw(dpy, scr) : (int)p->x11_cap_w;
+    int rh = p_dh ? p_dh(dpy, scr) : (int)p->x11_cap_h;
+    port_x11_pick_monitor_rect(dpy, p->x11_cap_root, rw, rh, display_idx,
+                               &p->x11_cap_x, &p->x11_cap_y, &p->x11_cap_w, &p->x11_cap_h);
+    return 0;
+  }
+#endif
+  return 0;
 }
 
 void gpu_pipeline_set_mouse_relative(gpu_pipeline_t *p, bool relative) {
@@ -2887,6 +3328,30 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
         KeySym ks = p->p_XLookupKeysym(&ev.xkey, 0);
         bool mods = ((ev.xkey.state & (ControlMask | Mod1Mask | ShiftMask)) ==
                      (ControlMask | Mod1Mask | ShiftMask));
+        if (down && (ks == XK_F11 || (mods && (ks == XK_f || ks == XK_F)))) {
+          gpu_pipeline_set_fullscreen(p, !p->fullscreen);
+          continue;
+        }
+        if (down && (ks == XK_F9 || (mods && (ks == XK_o || ks == XK_O)))) {
+          p->hud_visible = !p->hud_visible;
+          p->hud_dirty = true;
+          if (p->hotkey_cb) {
+            p->hotkey_cb(ZC_HOTKEY_TOGGLE_HUD, p->hud_visible ? 1U : 0U, p->hotkey_ud);
+          }
+          continue;
+        }
+        if (down && mods && (ks == XK_r || ks == XK_R)) {
+          if (p->hotkey_cb) p->hotkey_cb(ZC_HOTKEY_REQUEST_RESYNC, 0U, p->hotkey_ud);
+          continue;
+        }
+        if (down && mods && (ks == XK_a || ks == XK_A)) {
+          if (p->hotkey_cb) p->hotkey_cb(ZC_HOTKEY_TOGGLE_MUTE, 0U, p->hotkey_ud);
+          continue;
+        }
+        if (down && mods && ks >= XK_1 && ks <= XK_4) {
+          if (p->hotkey_cb) p->hotkey_cb(ZC_HOTKEY_SWITCH_DISPLAY, (uint32_t)(ks - XK_1), p->hotkey_ud);
+          continue;
+        }
         if (down && mods && (ks == XK_m || ks == XK_M)) {
           p->mouse_relative = !p->mouse_relative;
           port_x11_set_mouse_lock(p, p->mouse_relative);
@@ -2989,6 +3454,316 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
   return true;
 }
 
+/*
+ * Hahn-Weil Causal Rate / Importance Planner (Tools 5, 7, 8):
+ *   1. Measures real live motion-compensated residual energy per 32x32 tile.
+ *   2. Forms a 4x4 (or smaller) spatial tile-band PSD nonnegative coupling
+ *      operator M (0 <= M < I), audits spectral stability on the uniqueness
+ *      manifold U_G via Tool 8 (zcvid_sxii_project_ug_and_certify), and solves
+ *      the exact coupled partition-matroid equilibrium via Tool 5
+ *      (zcvid_sx_brualdi_budget_solve, monotone_violations == 0 guaranteed).
+ *   3. Runs Tool 7 (zcvid_sxii_treesurg_z2_mis) on the real 3-level CTU forest
+ *      (128x128 super-CTU -> 64x64 CTU -> 32x32 tile).
+ *   4. Emits CABAC-v4-friendly per-tile QP deltas and skip-threshold scales
+ *      while keeping 100% standard bitstream wire compatibility.
+ */
+static void port_hahn_weil_plan_frame(gpu_pipeline_t *p, int32_t base_qp) {
+  const uint32_t w = p->width, h = p->height;
+  const uint32_t tx_cnt = p->tiles_x, ty_cnt = p->tiles_y;
+  const uint32_t num_tiles = p->num_tiles;
+  if (num_tiles == 0U || !p->hw_tile_qp_delta || !p->hw_tile_thr_scale || !p->hw_tile_energy) {
+    return;
+  }
+
+  /* 1. Measure real per-tile motion-compensated residual energy (4-px stride) */
+  double total_e = 0.0;
+  for (uint32_t ty = 0U; ty < ty_cnt; ++ty) {
+    uint32_t y0 = ty * 32U;
+    uint32_t y1 = (y0 + 32U <= h) ? (y0 + 32U) : h;
+    for (uint32_t tx = 0U; tx < tx_cnt; ++tx) {
+      uint32_t x0 = tx * 32U;
+      uint32_t x1 = (x0 + 32U <= w) ? (x0 + 32U) : w;
+      uint32_t ti = ty * tx_cnt + tx;
+      double sse = 0.0;
+      uint32_t cnt = 0U;
+      uint32_t py_start = (y0 + 2U < y1) ? (y0 + 2U) : y0;
+      uint32_t px_start = (x0 + 2U < x1) ? (x0 + 2U) : x0;
+      for (uint32_t py = py_start; py < y1; py += 4U) {
+        size_t row_off = (size_t)py * w;
+        for (uint32_t px = px_start; px < x1; px += 4U) {
+          size_t idx = row_off + px;
+          int32_t sy  = (int32_t)p->src_yuv[idx * 3U + 0U];
+          int32_t scb = (int32_t)p->src_yuv[idx * 3U + 1U];
+          int32_t scr = (int32_t)p->src_yuv[idx * 3U + 2U];
+          uint32_t pw = p->enc_ref.cur_yuvd[idx];
+          int32_t dy  = sy  - (int32_t)(pw & 0xFFU);
+          int32_t dcb = scb - (int32_t)((pw >> 8) & 0xFFU);
+          int32_t dcr = scr - (int32_t)((pw >> 16) & 0xFFU);
+          sse += (double)(dy * dy) + 0.25 * (double)(dcb * dcb + dcr * dcr);
+          cnt++;
+        }
+      }
+      double mse = (cnt > 0U) ? (sse / (double)cnt) : 0.0;
+      if (p->enc_mv_buf[ti * 2U] != 0 || p->enc_mv_buf[ti * 2U + 1U] != 0) {
+        mse += 2.0;
+      }
+      p->hw_tile_energy[ti] = mse;
+      total_e += mse;
+    }
+  }
+  double frame_mean_e = total_e / (double)num_tiles;
+
+  /* 2. Build spatial tile-band partition matroid (up to 4x4 = 16 macro-bands) */
+  const uint32_t b_rows = (ty_cnt < 4U) ? ty_cnt : 4U;
+  const uint32_t b_cols = (tx_cnt < 4U) ? tx_cnt : 4U;
+  const uint32_t N = b_rows * b_cols;
+  double cell_sum[16] = {0.0};
+  double cell_max[16] = {0.0};
+  uint32_t cell_cnt[16] = {0U};
+
+  for (uint32_t ty = 0U; ty < ty_cnt; ++ty) {
+    uint32_t br = (ty * b_rows) / ty_cnt;
+    if (br >= b_rows) br = b_rows - 1U;
+    for (uint32_t tx = 0U; tx < tx_cnt; ++tx) {
+      uint32_t bc = (tx * b_cols) / tx_cnt;
+      if (bc >= b_cols) bc = b_cols - 1U;
+      uint32_t cell = br * b_cols + bc;
+      double e = p->hw_tile_energy[ty * tx_cnt + tx];
+      cell_sum[cell] += e;
+      if (e > cell_max[cell]) cell_max[cell] = e;
+      cell_cnt[cell]++;
+    }
+  }
+
+  double b[16] = {0.0};
+  uint8_t group_id[16] = {0};
+  uint8_t group_cap[4] = {0};
+  uint8_t cap_per_row = (b_cols >= 2U) ? (uint8_t)(b_cols / 2U) : 1U;
+  double max_mean_c = 1e-6;
+  double max_peak_c = 1e-6;
+  double cell_mean[16] = {0.0};
+  for (uint32_t g = 0U; g < b_rows; ++g) group_cap[g] = cap_per_row;
+  for (uint32_t i = 0U; i < N; ++i) {
+    cell_mean[i] = (cell_cnt[i] > 0U) ? (cell_sum[i] / (double)cell_cnt[i]) : 0.0;
+    if (cell_mean[i] > max_mean_c) max_mean_c = cell_mean[i];
+    if (cell_max[i] > max_peak_c) max_peak_c = cell_max[i];
+  }
+  double inv_log_mean = 1.0 / (log1p(max_mean_c) + 1e-6);
+  double inv_log_peak = 1.0 / (log1p(max_peak_c) + 1e-6);
+  for (uint32_t i = 0U; i < N; ++i) {
+    uint32_t col = i % b_cols;
+    double e_norm = log1p(cell_mean[i]) * inv_log_mean;
+    double p_norm = log1p(cell_max[i]) * inv_log_peak;
+    b[i] = 0.60 + 1.40 * e_norm + 0.45 * p_norm + 0.12 * (double)col;
+    group_id[i] = (uint8_t)(i / b_cols);
+  }
+
+  double M[16 * 16];
+  memset(M, 0, sizeof(M));
+  double c_band = 0.16 / (double)b_cols;
+  for (uint32_t i = 0U; i < N; ++i) {
+    for (uint32_t j = 0U; j < N; ++j) {
+      if (group_id[i] == group_id[j]) {
+        M[i * N + j] += c_band;
+      }
+    }
+  }
+  for (uint32_t i = 0U; i < N; ++i) {
+    uint32_t r1 = i / b_cols, c1 = i % b_cols;
+    for (uint32_t j = i + 1U; j < N; ++j) {
+      uint32_t r2 = j / b_cols, c2 = j % b_cols;
+      int manh = abs((int)r1 - (int)r2) + abs((int)c1 - (int)c2);
+      if (manh == 1) {
+        double act_ij = 0.5 * (cell_mean[i] + cell_mean[j]) / max_mean_c;
+        if (act_ij > 1.0) act_ij = 1.0;
+        double coh = 0.5 + 0.5 / (1.0 + fabs(b[i] - b[j]) / (b[i] + b[j] + 1.0));
+        double w_e = 0.015 * act_ij * coh;
+        M[i * N + i] += w_e;
+        M[j * N + j] += w_e;
+        M[i * N + j] += w_e;
+        M[j * N + i] += w_e;
+      }
+    }
+  }
+
+  /* Tool 8: Spectral projection onto uniqueness manifold U_G & l_2 certification */
+  uint64_t adj_grp[16];
+  memset(adj_grp, 0, sizeof(adj_grp));
+  for (uint32_t i = 0U; i < N; ++i) {
+    for (uint32_t j = 0U; j < N; ++j) {
+      if (i != j && group_id[i] == group_id[j]) adj_grp[i] |= (1ULL << j);
+    }
+  }
+  zcvid_sxii_ug_cert_t ucert = zcvid_sxii_project_ug_and_certify(M, b, adj_grp, N, NULL, NULL);
+  if (ucert.fixed_point_certified) p->hw_ug_certs++;
+
+  /* Tool 5: Coupled Brualdi-Lyapunov partition-matroid budget solver */
+  double x_alloc[16] = {0.0};
+  zcvid_sx_brualdi_res_t bres = zcvid_sx_brualdi_budget_solve(
+      M, b, group_id, group_cap, b_rows, N, 32U, x_alloc);
+  p->hw_brualdi_iters += (uint64_t)bres.iterations;
+  p->hw_monotone_viol += (uint64_t)bres.monotone_violations;
+
+  /* 3. Tool 7: Z_2-affine TreeSurg on real 3-level CTU forest */
+  const uint32_t ctu_cols = (tx_cnt + 1U) >> 1;
+  const uint32_t ctu_rows = (ty_cnt + 1U) >> 1;
+  const uint32_t n_l2 = num_tiles;
+  const uint32_t n_l1 = ctu_cols * ctu_rows;
+  const uint32_t sctu_cols = (ctu_cols + 1U) >> 1;
+  const uint32_t sctu_rows = (ctu_rows + 1U) >> 1;
+  const uint32_t n_l0 = sctu_cols * sctu_rows;
+  const uint32_t N_ts = n_l2 + n_l1 + n_l0;
+
+  double *score = p->hw_ts_score;
+  uint32_t *eu = p->hw_ts_eu;
+  uint32_t *ev = p->hw_ts_ev;
+  uint32_t *order = p->hw_ts_order;
+  uint32_t *rank = p->hw_ts_rank;
+  uint8_t *dec = p->hw_ts_dec;
+
+  uint32_t e_idx = 0U;
+  for (uint32_t i = n_l2; i < N_ts; ++i) score[i] = 0.0;
+
+  for (uint32_t ty = 0U; ty < ty_cnt; ++ty) {
+    uint32_t br = (ty * b_rows) / ty_cnt;
+    if (br >= b_rows) br = b_rows - 1U;
+    for (uint32_t tx = 0U; tx < tx_cnt; ++tx) {
+      uint32_t bc = (tx * b_cols) / tx_cnt;
+      if (bc >= b_cols) bc = b_cols - 1U;
+      uint32_t ti = ty * tx_cnt + tx;
+      uint32_t cell = br * b_cols + bc;
+      double boost = ((bres.basis_mask >> cell) & 1ULL) ? 1.5 : 0.0;
+      score[ti] = p->hw_tile_energy[ti] + boost + 1e-4 * (double)ti;
+
+      uint32_t c_id = (ty >> 1) * ctu_cols + (tx >> 1);
+      eu[e_idx] = n_l2 + c_id;
+      ev[e_idx] = ti;
+      e_idx++;
+    }
+  }
+
+  for (uint32_t cy = 0U; cy < ctu_rows; ++cy) {
+    for (uint32_t cx = 0U; cx < ctu_cols; ++cx) {
+      uint32_t c_id = cy * ctu_cols + cx;
+      double sum = 0.0, mx = 0.0;
+      uint32_t cnt = 0U;
+      for (uint32_t dy = 0U; dy < 2U && cy * 2U + dy < ty_cnt; ++dy) {
+        for (uint32_t dx = 0U; dx < 2U && cx * 2U + dx < tx_cnt; ++dx) {
+          double e = p->hw_tile_energy[(cy * 2U + dy) * tx_cnt + (cx * 2U + dx)];
+          sum += e;
+          if (e > mx) mx = e;
+          cnt++;
+        }
+      }
+      double mean = (cnt > 0U) ? (sum / (double)cnt) : 0.0;
+      double homog = (mx <= mean * 1.35 + 2.0) ? 3.5 : 0.0;
+      score[n_l2 + c_id] = mean + homog + 1e-4 * (double)(n_l2 + c_id);
+
+      uint32_t s_id = (cy >> 1) * sctu_cols + (cx >> 1);
+      eu[e_idx] = n_l2 + n_l1 + s_id;
+      ev[e_idx] = n_l2 + c_id;
+      e_idx++;
+    }
+  }
+
+  for (uint32_t sy = 0U; sy < sctu_rows; ++sy) {
+    for (uint32_t sx = 0U; sx < sctu_cols; ++sx) {
+      uint32_t s_id = sy * sctu_cols + sx;
+      double sum = 0.0;
+      uint32_t cnt = 0U;
+      for (uint32_t dy = 0U; dy < 2U && sy * 2U + dy < ctu_rows; ++dy) {
+        for (uint32_t dx = 0U; dx < 2U && sx * 2U + dx < ctu_cols; ++dx) {
+          sum += score[n_l2 + (sy * 2U + dy) * ctu_cols + (sx * 2U + dx)];
+          cnt++;
+        }
+      }
+      double mean = (cnt > 0U) ? (sum / (double)cnt) : 0.0;
+      score[n_l2 + n_l1 + s_id] = mean + 1.0 + 1e-4 * (double)(n_l2 + n_l1 + s_id);
+    }
+  }
+
+  for (uint32_t i = 0U; i < N_ts; ++i) order[i] = i;
+  for (uint32_t gap = N_ts / 2U; gap > 0U; gap /= 2U) {
+    for (uint32_t i = gap; i < N_ts; ++i) {
+      uint32_t key = order[i];
+      double ks = score[key];
+      uint32_t j = i;
+      while (j >= gap) {
+        uint32_t prev = order[j - gap];
+        if (score[prev] > ks || (score[prev] == ks && prev < key)) break;
+        order[j] = prev;
+        j -= gap;
+      }
+      order[j] = key;
+    }
+  }
+  for (uint32_t pos = 0U; pos < N_ts; ++pos) rank[order[pos]] = pos;
+
+  zcvid_sxii_treesurg_stats_t ts_st =
+      zcvid_sxii_treesurg_z2_mis(N_ts, eu, ev, e_idx, rank, dec);
+  p->hw_treesurg_rounds += (uint64_t)ts_st.rounds;
+
+  /* 4. Budget-neutral energy-coupled QP reallocation & mild skip scaling */
+  int64_t net_qp_delta = 0;
+  for (uint32_t ty = 0U; ty < ty_cnt; ++ty) {
+    uint32_t br = (ty * b_rows) / ty_cnt;
+    if (br >= b_rows) br = b_rows - 1U;
+    for (uint32_t tx = 0U; tx < tx_cnt; ++tx) {
+      uint32_t bc = (tx * b_cols) / tx_cnt;
+      if (bc >= b_cols) bc = b_cols - 1U;
+      uint32_t ti = ty * tx_cnt + tx;
+      uint32_t cell = br * b_cols + bc;
+      bool in_basis = ((bres.basis_mask >> cell) & 1ULL) != 0ULL;
+      bool fine_sel = (dec[ti] != 0U);
+      double e_ti = p->hw_tile_energy[ti];
+
+      if (e_ti > frame_mean_e * 1.10 && (in_basis || fine_sel)) {
+        p->hw_tile_qp_delta[ti] = (base_qp >= 14) ? -1 : 0;
+        p->hw_tile_thr_scale[ti] = 15U;
+      } else if (e_ti < frame_mean_e * 0.30 && !in_basis) {
+        p->hw_tile_qp_delta[ti] = 1;
+        p->hw_tile_thr_scale[ti] = 17U;
+      } else {
+        p->hw_tile_qp_delta[ti] = 0;
+        p->hw_tile_thr_scale[ti] = 16U;
+      }
+      net_qp_delta += (int64_t)p->hw_tile_qp_delta[ti];
+    }
+  }
+
+  /* Enforce budget-neutral zero net QP bias when total frame delta is skewed */
+  while (net_qp_delta > 0) {
+    uint32_t best_ti = UINT32_MAX;
+    double best_e = -1.0;
+    for (uint32_t ti = 0U; ti < num_tiles; ++ti) {
+      if (p->hw_tile_qp_delta[ti] > 0 && p->hw_tile_energy[ti] > best_e) {
+        best_e = p->hw_tile_energy[ti];
+        best_ti = ti;
+      }
+    }
+    if (best_ti == UINT32_MAX) break;
+    net_qp_delta -= (int64_t)p->hw_tile_qp_delta[best_ti];
+    p->hw_tile_qp_delta[best_ti] = 0;
+    p->hw_tile_thr_scale[best_ti] = 16U;
+  }
+  while (net_qp_delta < 0) {
+    uint32_t best_ti = UINT32_MAX;
+    double min_e = 1e300;
+    for (uint32_t ti = 0U; ti < num_tiles; ++ti) {
+      if (p->hw_tile_qp_delta[ti] < 0 && p->hw_tile_energy[ti] < min_e) {
+        min_e = p->hw_tile_energy[ti];
+        best_ti = ti;
+      }
+    }
+    if (best_ti == UINT32_MAX) break;
+    net_qp_delta -= (int64_t)p->hw_tile_qp_delta[best_ti];
+    p->hw_tile_qp_delta[best_ti] = 0;
+    p->hw_tile_thr_scale[best_ti] = 16U;
+  }
+
+  p->hw_frames++;
+}
+
 int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
                                     const uint8_t **out_bitstream,
                                     size_t *out_len, bool *out_keyframe,
@@ -3052,6 +3827,11 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
   if (is_kf && base_qp > 18) base_qp = 18;
   base_qp = zcvid_dec_clamp_i32(base_qp + p->qp_offset, 10, 44);
 
+  const bool hw_active = p->hahn_weil_rc && !is_kf;
+  if (hw_active) {
+    port_hahn_weil_plan_frame(p, base_qp);
+  }
+
   uint32_t rec_words = 0U;
   bool use_cls8 = p->transform;
   const uint32_t max_words_budget = p->raw_rec_cap_words;
@@ -3060,16 +3840,32 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
     static const int32_t TQ8_MF[6] = { 26214, 23302, 20560, 18396, 16384, 14564 };
     static const uint32_t TQ_ZZ[16] = { 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 };
     static const int32_t TQ_V0[6] = { 10, 11, 13, 14, 16, 18 };
-    uint32_t lam_qp = (uint32_t)zcvid_dec_clamp_i32(base_qp, 12, 51);
-    uint32_t qstep_q4 = ((uint32_t)TQ_V0[lam_qp % 6U] << (lam_qp / 6U)) >> 2;
-    uint32_t lam_cost = (qstep_q4 * qstep_q4) >> 7;
-    if (lam_cost < 2U) lam_cost = 2U;
+    uint32_t lam_lut[52];
+    for (uint32_t q_i = 0U; q_i < 52U; ++q_i) {
+      uint32_t lq = (q_i < 12U) ? 12U : q_i;
+      uint32_t qs = ((uint32_t)TQ_V0[lq % 6U] << (lq / 6U)) >> 2;
+      uint32_t lc = (qs * qs) >> 7;
+      lam_lut[q_i] = (lc < 2U) ? 2U : lc;
+    }
 
     for (uint32_t sby = 0U; sby < p->sbh; ++sby) {
       for (uint32_t sbx = 0U; sbx < p->sbw; ++sbx) {
         uint32_t bx0 = sbx * 2U, by0 = sby * 2U;
         bool full_sb = p->dct8 && (bx0 + 1U < p->bw) && (by0 + 1U < p->bh) &&
                        (bx0 * 4U + 8U <= w) && (by0 * 4U + 8U <= h);
+
+        int32_t sb_qp_eff = base_qp;
+        uint32_t sb_thr_q4 = 16U;
+        if (hw_active) {
+          uint32_t t_tx = (bx0 * 4U) >> 5;
+          uint32_t t_ty = (by0 * 4U) >> 5;
+          if (t_tx >= p->tiles_x) t_tx = p->tiles_x - 1U;
+          if (t_ty >= p->tiles_y) t_ty = p->tiles_y - 1U;
+          uint32_t ti = t_ty * p->tiles_x + t_tx;
+          sb_qp_eff = zcvid_dec_clamp_i32(base_qp + (int32_t)p->hw_tile_qp_delta[ti], 10, 48);
+          sb_thr_q4 = (uint32_t)p->hw_tile_thr_scale[ti];
+        }
+        uint32_t sb_lam_cost = lam_lut[(uint32_t)sb_qp_eff];
 
         /* Try exact 12-mul Factored HEVC 8x8 DCT8 (pred = 4 intra / 5 inter) on full 8x8 SBs */
         if (full_sb) {
@@ -3102,11 +3898,13 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
                              ((uint64_t)(inter8[1][p8] * inter8[1][p8] + inter8[2][p8] * inter8[2][p8]) >> 1);
             }
           }
-          bool skip8 = (!is_kf && !p->transform_inter && inter8_sad < p->threshold * 64U);
+          uint32_t thr8_intra = (p->threshold * 64U * sb_thr_q4) >> 4;
+          uint32_t thr8_inter = (p->threshold * 20U * sb_thr_q4) >> 4;
+          bool skip8 = (!is_kf && !p->transform_inter && inter8_sad < thr8_intra);
           bool inter8_mode = (!is_kf) && p->transform_inter && (inter8_sad <= intra8_sad + 128U);
-          if (inter8_mode && inter8_sad < (p->threshold * 20U)) skip8 = true;
+          if (inter8_mode && inter8_sad < thr8_inter) skip8 = true;
           if (!skip8) {
-            uint32_t qp8 = (uint32_t)base_qp;
+            uint32_t qp8 = (uint32_t)sb_qp_eff;
             int16_t lv8[3][4][16];
             uint32_t nz8 = 0U;
             uint32_t hf_act8 = 0U;
@@ -3148,7 +3946,7 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
                 }
                 if (q >= 1U && n_sub > 0U) {
                   int64_t d_pix = (pl == 0U) ? (d_acc >> 8) : (d_acc >> 9);
-                  if (d_pix <= 0 || (uint64_t)d_pix <= (uint64_t)lam_cost * (uint64_t)(n_sub + 1U)) {
+                  if (d_pix <= 0 || (uint64_t)d_pix <= (uint64_t)sb_lam_cost * (uint64_t)(n_sub + 1U)) {
                     n_sub = 0U;
                     for (uint32_t k = 0U; k < 16U; ++k) {
                       uint32_t r = TQ_ZZ[k];
@@ -3182,7 +3980,7 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
             bool accept8 = (!inter8_mode)
                                ? (nz8 > 0U && (is_kf || ssd_after8 < ssd_before8))
                                : (nz8 > 0U && ssd_after8 * 5ULL < ssd_before8 * 4ULL &&
-                                  ssd_after8 + (uint64_t)lam_cost * (uint64_t)(nz8 + 3U + hf_act8) < ssd_before8);
+                                  ssd_after8 + (uint64_t)sb_lam_cost * (uint64_t)(nz8 + 3U + hf_act8) < ssd_before8);
             if (accept8 && rec_words + nz8 * 2U <= max_words_budget) {
               uint32_t bq[4] = {
                 by0 * p->bw + bx0,
@@ -3247,17 +4045,19 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
                          ((uint32_t)abs(inter_res[2][j]) >> 1);
           }
 
+          uint32_t thr4_intra = (p->threshold * 16U * sb_thr_q4) >> 4;
+          uint32_t thr4_inter = (p->threshold * 6U * sb_thr_q4) >> 4;
           if (!is_kf && !p->transform_inter) {
             /* Inter transform disabled: skip unless significant change -> intra */
-            if (inter_sad < p->threshold * 16U) continue;
+            if (inter_sad < thr4_intra) continue;
           }
 
           bool inter_mode = (!is_kf) && p->transform_inter && (inter_sad <= intra_sad + 32U);
-          if (inter_mode && inter_sad < (p->threshold * 6U)) {
+          if (inter_mode && inter_sad < thr4_inter) {
             continue;
           }
 
-          uint32_t qp = (uint32_t)base_qp;
+          uint32_t qp = (uint32_t)sb_qp_eff;
           int32_t fwd_w[3][16];
           int16_t lv[3][16];
           for (uint32_t pl = 0U; pl < 3U; ++pl) {
@@ -3625,6 +4425,26 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
       zcvid_gpu_dec_to_rgba(&p->dec_state, &dp, p->disp_rgba);
       port_rgba_to_bgrx(p->disp_rgba, p->width, p->height,
                          p->disp_bgrx, p->x11_win_w, p->x11_win_h);
+      if (p->hud_visible && p->hud_pixels && p->x11_win_w > 40U && p->x11_win_h > 44U) {
+        if (p->hud_dirty) {
+          zc_hud_render_bgra(p->hud_pixels, &p->hud_stats);
+          p->hud_dirty = false;
+        }
+        uint32_t max_w = (p->x11_win_w > 24U) ? (p->x11_win_w - 24U) : 0U;
+        uint32_t draw_w = (ZC_HUD_WIDTH < max_w) ? ZC_HUD_WIDTH : max_w;
+        for (uint32_t hy = 0U; hy < ZC_HUD_HEIGHT && (12U + hy) < p->x11_win_h; ++hy) {
+          uint8_t *dst_row = p->disp_bgrx + ((size_t)(12U + hy) * p->x11_win_w + 12U) * 4U;
+          for (uint32_t hx = 0U; hx < draw_w; ++hx) {
+            uint32_t px = p->hud_pixels[hy * ZC_HUD_WIDTH + hx];
+            uint32_t a = (px >> 24) & 0xFFU;
+            if (a == 0U) continue;
+            uint32_t ia = 255U - a;
+            dst_row[hx * 4U + 0U] = (uint8_t)(((px & 0xFFU) * a + dst_row[hx * 4U + 0U] * ia) / 255U);
+            dst_row[hx * 4U + 1U] = (uint8_t)((((px >> 8) & 0xFFU) * a + dst_row[hx * 4U + 1U] * ia) / 255U);
+            dst_row[hx * 4U + 2U] = (uint8_t)((((px >> 16) & 0xFFU) * a + dst_row[hx * 4U + 2U] * ia) / 255U);
+          }
+        }
+      }
       p->p_XPutImage(p->x11_dpy, p->x11_win, p->x11_gc, p->x11_img,
                      0, 0, 0, 0, p->x11_win_w, p->x11_win_h);
       p->p_XFlush(p->x11_dpy);

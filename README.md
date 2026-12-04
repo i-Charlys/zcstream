@@ -17,7 +17,7 @@ Ultra-low-latency GPU & CPU video streaming pipelines and Parsec/Moonlight-style
 >
 > Benchmarks compare our custom Zcvid pipeline directly against NVIDIA hardware NVENC H.264 on identical fractional-motion sequences—documenting openly both where Zcvid wins and where NVENC remains ahead (`2.9`–`4.3 dB` on camera panning), alongside experiments tested and discarded.
 >
-> The underlying network transport (`zcrudp`) and NAT traversal (`zpsync`) live in separate companion repositories.
+> The underlying network transport (`zcrudp`) and NAT traversal (`zpsync`) live in separate companion repositories, and standalone research mathematics / Lean 4 formalizations (`48` modules) + Hahn-Weil shaders reside in [`zcmath`](../zcmath) (split from `zcvid` at `82cc51d`, verified at `9e21d6d`).
 
 ---
 
@@ -27,7 +27,7 @@ Ultra-low-latency GPU & CPU video streaming pipelines and Parsec/Moonlight-style
 | :--- | :--- | :--- | :--- |
 | **NVENC Direct (H.264, 25 Mbps, ARGB Zero-Copy)** | ~2.6 ms | ~82 µs | **3.33 ms** *(min 2.23 ms)* |
 | **Pyrowave (Wavelets, ~120 Mbps) + Winsock RIO** | **~0.50 ms** *(0.29 + 0.21 ms)* | ~785 µs *(~105 pkts/frame)* | **1.33 ms** *(min 1.20 ms)* |
-| **Zcvid HLSL Hybrid (25 Mbps, pacing + EC + QPel)** | ~0.96–1.31 ms *(0.5–0.7 ms CPU dec)* | ~170 µs TX p50 | **0.83–1.31 ms** *(0 px drift)* |
+| **Zcvid HLSL Hybrid (TITAN RTX zero-copy `--synth`, `2.2 Mbps`)** | `~0.61 ms` enc / `0.08 ms` GPU dec | ~28 µs TX | **`0.80 ms` p50** *(vs `1.50–1.73 ms` enc on saturated `26.8 Mbps` `MULTI` motion w/ PCIe upload, 0 px drift)* |
 
 Under simulated degraded network (`--nasty`: 5% random loss + 8% 3-pkt bursts + 15% reordering + 5% duplicates + 2–5 ms OWD/jitter), Cauchy $\mathrm{GF}(2^8)$ FEC (`--fec 3`) runs in **32 µs p50 TX** and recovers frames in 0-RTT.
 
@@ -90,8 +90,8 @@ frame panned by (7, 5) px per frame at 120 fps:
 The real bitrate stays under the target once the codec reaches its quality
 floor (threshold 6).
 
-A frame is cut into up to 16 chunks coded on as many threads (every logical
-processor but one), about 1 ms each way at 25 Mbps. The coder is bounded in
+A frame is cut into up to 32 chunks (`ZCVID_EC_MAX_CHUNKS = 32`, typically `22` at 25 Mbps `MULTI`) coded on as many threads (every logical
+processor but one), about 0.3–0.5 ms encode / 0.14 ms decode at 25 Mbps. The coder is bounded in
 time, not in size: each side measures what a record word costs it and spends
 at most 30 % of the frame period. Records beyond that budget are not dropped
 and the frame does not fall back as a whole: they follow, in the same frame,
@@ -127,7 +127,7 @@ indexing fix). On cuts and keyframes, GPU-autonomous **Cut-Only `ZCRB`**
 (`pred = 6`, `gpu_pipeline_zcvid_set_zcrb`, enabled by default and negotiated
 via `ZCEC` bit `5`) runs 2-pass Red-Black 4-directional harmonic intra via
 `CSTqPassBInit` + `CSITransHarm` (`-15.4%` cut bytes on `CINEMA f60`), while
-inter frames bypass Pass B (`gs_skip_pass`) at `0.00 ms` / `0 dB` overhead.
+inter frames bypass Pass B via 0-group `DispatchIndirect` (`CSTqPassBInit` + indirect args only, `0 dB` quality overhead).
 Rate control also tracks consecutive over-budget frames (`zcvid_rc_over_streak`)
 to tighten `zcvid_tq_qp` instead of camping at the `1.25×` slack ceiling.
 
@@ -138,17 +138,32 @@ Measured on NVIDIA TITAN RTX (`1920×1080 @ 120 Hz`, `25 Mbps` target, `180 fram
 
 | Scene (`1920×1080`) | `Zcvid` (`MV16=1`, Cut-Only `ZCRB`) | Bitrate & Frames | Clean Latency *(avg enc / dec)* | `NVENC` Ref *(MFT NV12 BT.601)* |
 | :--- | :--- | :--- | :--- | :--- |
-| **`MULTI=1`** *(pan BG + UI card + HUD + sprites)* | **`48.70 dB`** *(min 48.18)* | `26.8 Mbps` (`27.9 kB/fr`, `ec 164/180`) | **`1.84 ms`** enc / `0.15 ms` dec | `30.26 dB` *(21.2 Mbps, 2.46 / 0.15 ms)* |
+| **`MULTI=1`** *(pan BG + UI card + HUD + sprites)* | **`48.70 dB`** *(min 48.18)* | `26.8 Mbps` (`27.9 kB/fr`, `ec 164/180`) | **`1.73 ms`** moving enc *(`0.47 ms` GPU active + 8.3 MB upload)* / `0.14 ms` dec | `30.26 dB` *(21.2 Mbps, 2.46 / 0.15 ms)* |
 | **`FPAN=2.5,1.25`** *(bicubic fractional pan)* | **`40.11 dB`** *(min 39.15)* | `28.3 Mbps` (`29.4 kB/fr`, `ec 170/180`) | **`2.69 ms`** enc / `0.17 ms` dec | `31.40 dB` *(24.5 Mbps, 3.10 / 0.17 ms)* |
 | **`ZOOM=2`** *(optical zoom)* | **`42.02 dB`** *(min 41.61)* | `29.3 Mbps` (`30.6 kB/fr`, `ec 170/180`) | **`2.76 ms`** enc / `0.19 ms` dec | `31.57 dB` *(22.4 Mbps, 3.08 / 0.18 ms)* |
 | **`CINEMA=1`** *(hard cuts + fade + zoom)* | **`43.15 dB`** *(min 38.69)* | `26.3 Mbps` (`27.4 kB/fr`, `ec 180/180`, `f60=113.6 kB`) | **`2.20 ms`** enc / `0.17 ms` dec | `29.60 dB` *(min 27.22, 20.9 Mbps, 3.12 / 0.15 ms)* |
 
-> **Rejected trade-offs:** Always-on inter `ZCRB` (`-0.35 dB` on `FPAN` and `+0.44 ms`
+> **Rejected trade-offs & comparator note:** Always-on inter `ZCRB` (`-0.35 dB` on `FPAN` and `+0.44 ms`
 > inter dispatch overhead due to the `52%/48%` Red/Black split), tighter Stage-2
 > qpel penalties (`-1.2` to `-1.6 dB` on `FPAN`/`ZOOM`), and `8×8` MV splitting
 > (`32,640` MVs ≈ `5 Mbps` bitrate overhead at a `25 Mbps` target) were measured
 > and rejected. Note also that the `NVENC` comparator uses the repo's MFT/VP NV12
 > 4:2:0 BT.601 conversion path while `Zcvid` stays full-chroma 4:4:4.
+>
+> **TITAN RTX `ZCVID_PROFILE=1 CPUDEC=1` GPU Timestamp Breakdown (`zcvid_motion_bench.exe`):**
+> - **1080p `MULTI=1` (`1920×1080 @ 120 Hz`, `25 Mbps`)**: `48.70 dB` avg (`48.18` min), `26.8 Mbps`, GPU stages `584 µs` (`luma=23 mv=180 pred=57 tq=287 enc=5 dma=32`), `enc avg=1836 µs` / `dec avg=121 µs`, `mismatch=0`, `zcvid_gpu_cpu_dec bit-exact mismatch=0`.
+> - **4K `v=(2,1)` (`3840×2160 @ 120 Hz`, `50 Mbps`)**: `48.14 dB` avg (`47.57` min), `34.8 Mbps`, GPU stages `2198 µs` (`luma=82 mv=652 pred=236 tq=1146 enc=6 dma=76`), `enc avg=5492 µs` / `dec avg=269 µs`, `mismatch=0`, `zcvid_gpu_cpu_dec bit-exact mismatch=0`.
+> - **Standalone Hahn-Weil / Tropical Kernels (`zcmath/shaders`)**: `CS_BlellochTropicalRDO` (`82.38 µs`), `CS_J2TubularResolvent` (`39.07 µs`), `CS_TreeSurgZ2Step` (`56.71` / `85.56 µs`), and `CS_BrualdiScoreUpdate` (`16.82` / `761.76 µs`) — see [`zcmath/shaders/README.md`](../zcmath/shaders/README.md).
+
+---
+
+## Hardware-Agnostic GPU, SIMD & Experimental Hahn-Weil RC
+
+- **Multi-vendor DXGI adapter selection (`src/gpu_pipeline_win32.c`)**: enumerates hardware DXGI adapters (filtering out WARP/software `0x1414`), prefers active desktop output, and supports `ZC_GPU_VENDOR` (vendor name or PCI ID) and `ZC_PREFER_NVIDIA=1` overrides. Direct NVENC (`setup_direct_nvenc`) is strictly gated on `vendor_id == 0x10DE`; non-NVIDIA adapters (AMD `0x1002`, Intel `0x8086`, Qualcomm `0x5143`/`0x4D4F4351`, ARM `0x13B5`, Apple `0x106B`) fall back cleanly to the vendor-agnostic D3D11 Zcvid `cs_5_0` compute backend.
+- **Wave-agnostic HLSL `cs_5_0` shaders**: [`zcvid_encode.hlsl`](../zcvid/shaders/zcvid_encode.hlsl) and [`zcvid_decode.hlsl`](../zcvid/shaders/zcvid_decode.hlsl) use `groupshared` reductions + `GroupMemoryBarrierWithGroupSync()` with zero SM 6.0 `Wave*` intrinsics.
+- **Zero-SDK Vulkan compute probe (`src/gpu_vulkan_probe.h`)**: `zc_vk_probe_devices()` dynamically loads `vulkan-1.dll`, `libvulkan.so.1`, `libvulkan.1.dylib`, or `libMoltenVK.dylib` at runtime with zero Vulkan SDK headers at compile time.
+- **Portable CPU + runtime SIMD dispatch**: `CMakeLists.txt` (`ZC_SIMD=AUTO|PORTABLE|AVX2|NEON|SCALAR`) never forces `-mavx2` on ARM64, Apple Silicon, or RISC-V 64; [`zcvid_simd.h`](../zcvid/include/zcvid_simd.h) gates AVX2 behind runtime `CPUID` + `OSXSAVE`/`XGETBV`, supports NEON and pure C11 scalar fallback, and honors `ZCVID_DISABLE_SIMD=1` (verified by `tests/test_hardware_agnostic.c`).
+- **Experimental Hahn-Weil Causal Rate Control (opt-in, OFF by default)**: `gpu_pipeline_zcvid_set_hahn_weil_rc(p, enable)` (`src/zc_hahn_weil_rc.h`, `tests/test_zcstream_hahn_weil.c`) is **OFF by default** and experimentally opt-in on `gpu_pipeline_portable.c` (with a no-op stub on `gpu_pipeline_win32.c`).
 
 Blocks that need intra (disocclusion) can be coded with the 4x4 integer
 transform of H.264 instead of raw samples (`gpu_pipeline_zcvid_set_transform`,

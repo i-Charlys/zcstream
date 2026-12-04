@@ -1,4 +1,5 @@
 build/
+build_portable/
 third_party/
 *.exe
 *.obj

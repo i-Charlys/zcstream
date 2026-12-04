@@ -3,6 +3,7 @@
 
 #include "rudp_io.h"
 #include "rudp_nextgen.h"
+#include "zcvid_packed_compact.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -62,16 +63,23 @@ typedef struct {
 
 #define ZC_NET_QUEUE_CAP 2048U
 
-/* A frame the transmitter keeps so that lost fragments can be sent again. */
+/* A frame the transmitter keeps inside a pause-free compacting arena
+ * (zcvid_packed_compact.h) so lost fragments can be sent again without
+ * per-frame heap reallocations. */
 typedef struct {
   bool valid;
   bool keyframe;
   uint8_t fec_shards;
   uint32_t frame_id;
   size_t len;
-  size_t cap;
-  uint8_t *data;
+  ZcPackHandle handle;
 } zc_tx_history_t;
+
+typedef int (*zc_video_tx_seal_fn)(void *user_ctx,
+                                   const uint8_t *plaintext, size_t pt_len,
+                                   uint8_t *out_wire, size_t out_cap);
+
+typedef void (*zc_video_pace_wait_fn)(void *user_ctx, uint32_t wait_us);
 
 typedef struct {
   uint8_t *pool_backing;
@@ -93,11 +101,24 @@ typedef struct {
   /* Optional Winsock RIO batch TX state (host-side OS I/O, outside zcrudp) */
   bool rio_ready;
   void *rio_state;
-  /* Retransmission history (zc_video_tx_enable_history), a ring by frame id */
+  /* Retransmission history (zc_video_tx_enable_history), a ring by frame id
+   * backed by a bounded-pause local-compaction arena (Problem #2). */
   zc_tx_history_t *history;
   uint32_t history_frames;
+  ZcPackBuffer history_arena;
+  bool history_arena_ready;
+  uint64_t history_evictions;
   uint64_t frags_resent;
   uint64_t resend_misses; /* fragments asked for a frame no longer kept */
+  /* Optional AEAD encryption callback applied per datagram before socket TX */
+  zc_video_tx_seal_fn tx_seal_fn;
+  void *tx_seal_ctx;
+  /* Optional productive pacer wait callback and wait-harvest counters */
+  zc_video_pace_wait_fn pace_wait_fn;
+  void *pace_wait_ctx;
+  bool pace_wait_active;
+  uint64_t pace_wait_calls;
+  uint64_t tail_probes_sent;
 } zc_video_tx_t;
 
 /* Frames being reassembled at the same time. Jitter and reordering interleave
@@ -128,6 +149,7 @@ typedef struct {
   uint8_t *buf;          /* frame_cap bytes reserved, buf_committed of them usable */
   size_t buf_committed;
   uint8_t *parity_buf;   /* ZC_MAX_PARITY_SHARDS * ZC_FRAG_MTU */
+  uint8_t xor_acc[ZC_FRAG_MTU]; /* Streaming XOR accumulator for O(1) 1-loss recovery */
 } zc_video_rx_slot_t;
 
 typedef struct {
@@ -147,6 +169,7 @@ typedef struct {
   uint64_t nack_interval_us;
   uint64_t now_us;        /* zc_video_rx_tick */
   uint64_t nacks_built;
+  uint64_t early_nacks_built;
   uint32_t recent_ids[ZC_RX_RECENT]; /* frames already delivered */
   uint32_t recent_count;
   uint32_t recent_pos;
@@ -175,6 +198,18 @@ int zc_video_tx_init(zc_video_tx_t *tx, size_t pool_pages,
                      uint32_t initial_bps, uint32_t min_bps,
                      uint32_t max_bps, uint8_t fec_shards,
                      const zc_net_impair_t *impair, uint64_t now_us);
+/**
+ * Registers an optional per-datagram encryption/sealing hook (e.g. ZPSync
+ * ChaCha20-Poly1305 AEAD). Applied when RIO is not enabled.
+ */
+void zc_video_tx_set_tx_seal(zc_video_tx_t *tx, zc_video_tx_seal_fn fn,
+                             void *user_ctx);
+/**
+ * Registers a productive callback invoked whenever the SCReAM/L4S pacer has a
+ * non-zero wait window, before sleeping/yielding.
+ */
+void zc_video_tx_set_pace_wait_cb(zc_video_tx_t *tx, zc_video_pace_wait_fn fn,
+                                  void *user_ctx);
 /**
  * Switches the transmitter to Winsock Registered I/O on a connected UDP socket
  * created with WSA_FLAG_REGISTERED_IO. Once enabled every datagram (data, FEC
@@ -206,6 +241,15 @@ int zc_video_tx_flush_net(zc_video_tx_t *tx, uintptr_t udp_sock,
 int zc_video_tx_enable_history(zc_video_tx_t *tx, uint32_t frames);
 
 /**
+ * Queries live statistics of the pause-free compacting TX history arena.
+ */
+void zc_video_tx_history_stats(const zc_video_tx_t *tx,
+                               uint32_t *out_live_bytes,
+                               uint32_t *out_cap_bytes,
+                               uint64_t *out_max_pause_bytes,
+                               uint64_t *out_holes_coalesced);
+
+/**
  * Sends again data fragments of a frame still in the history: the `count`
  * indices in `frags`, or every data fragment when count is 0. Returns the
  * number of fragments sent, 0 when the frame is no longer kept.
@@ -214,6 +258,15 @@ int zc_video_tx_resend(zc_video_tx_t *tx, uintptr_t udp_sock,
                        const void *dst_addr, int dst_addr_len,
                        uint32_t frame_id, const uint16_t *frags, uint16_t count,
                        uint64_t now_us, bool apply_impair);
+
+/**
+ * Opportunistic Tail-Loss Probe (TLP): retransmits only the last data fragment
+ * of `frame_id` if still present in TX history. Returns 1 if sent, 0 if absent.
+ */
+int zc_video_tx_send_tail_probe(zc_video_tx_t *tx, uintptr_t udp_sock,
+                                const void *dst_addr, int dst_addr_len,
+                                uint32_t frame_id, uint64_t now_us,
+                                bool apply_impair);
 
 /**
  * Feeds an OWD + acked-bytes sample back into the SCReAM/L4S pacer.
@@ -226,6 +279,7 @@ void zc_video_tx_on_ack(zc_video_tx_t *tx, uint32_t owd_us,
 #define ZC_NACK_MAGIC "ZCNK"
 #define ZC_NACK_HDR_SZ 10U
 #define ZC_NACK_MAX_FRAGS 512U
+#define ZC_EARLY_NACK_GAP 3U
 
 /**
  * Splits a link budget between video and what carrying it costs. Fragment

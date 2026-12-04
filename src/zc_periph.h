@@ -156,6 +156,7 @@ typedef struct zc_input_injector_s zc_input_injector_t;
 zc_input_injector_t *zc_input_injector_create(uint32_t display_idx,
                                               bool enable_kb_mouse,
                                               bool enable_gamepad);
+void zc_input_injector_set_display(zc_input_injector_t *inj, uint32_t display_idx);
 void zc_input_injector_destroy(zc_input_injector_t *inj);
 int zc_input_injector_apply_input(zc_input_injector_t *inj, const zc_input_event_t *ev);
 int zc_input_injector_apply_gamepad(zc_input_injector_t *inj, const zc_gamepad_state_t *gp);
@@ -192,6 +193,21 @@ zc_audio_engine_t *zc_audio_playback_start(uint8_t channels,
                                            zc_audio_ring_t *ring);
 
 void zc_audio_engine_stop(zc_audio_engine_t *eng);
+
+/* =========================================================================
+ * Bidirectional Clipboard Sync (ZCCB)
+ * ========================================================================= */
+
+#define ZC_CLIPBOARD_MAGIC "ZCCB"
+#define ZC_CLIPBOARD_HDR_SIZE 10U
+#define ZC_CLIPBOARD_MAX_BYTES 1024U
+
+int zc_clipboard_pack(uint32_t seq, const char *utf8, size_t len,
+                      uint8_t *out_pkt, size_t out_cap);
+int zc_clipboard_unpack(const uint8_t *pkt, size_t pkt_len,
+                        uint32_t *out_seq, char *out_utf8, size_t out_cap);
+int zc_clipboard_get_text(char *out_utf8, size_t out_cap);
+int zc_clipboard_set_text(const char *utf8);
 
 /* =========================================================================
  * Device Enumeration (--list-devices)

@@ -124,26 +124,22 @@ static uint32_t xorshift32(uint32_t *state) {
 static uint8_t gf256_mul_1d(uint8_t a, uint8_t b) {
   uint8_t p = 0U;
   for (unsigned i = 0U; i < 8U; ++i) {
-    if (b & 1U) p ^= a;
+    p ^= (b & 1U) ? a : 0U;
     uint8_t hi = (uint8_t)(a & 0x80U);
-    a <<= 1U;
-    if (hi) a ^= 0x1DU;
+    a = (uint8_t)((uint8_t)(a << 1U) ^ (hi ? 0x1DU : 0U));
     b >>= 1U;
   }
   return p;
 }
 
 static uint8_t gf256_inv_1d(uint8_t a) {
-  if (a == 0U) return 0U;
   uint8_t r = 1U;
-  uint8_t base = a;
-  uint8_t exp = 254U;
-  while (exp > 0U) {
-    if (exp & 1U) r = gf256_mul_1d(r, base);
-    base = gf256_mul_1d(base, base);
-    exp >>= 1U;
+  uint8_t p = a;
+  for (unsigned bit = 1U; bit < 8U; ++bit) {
+    p = gf256_mul_1d(p, p);
+    r = gf256_mul_1d(r, p);
   }
-  return r;
+  return (a <= 1U) ? a : r;
 }
 
 /*
@@ -211,6 +207,20 @@ int zc_video_tx_init(zc_video_tx_t *tx, size_t pool_pages,
     return -1;
   }
   return 0;
+}
+
+void zc_video_tx_set_tx_seal(zc_video_tx_t *tx, zc_video_tx_seal_fn fn,
+                             void *user_ctx) {
+  if (!tx) return;
+  tx->tx_seal_fn = fn;
+  tx->tx_seal_ctx = user_ctx;
+}
+
+void zc_video_tx_set_pace_wait_cb(zc_video_tx_t *tx, zc_video_pace_wait_fn fn,
+                                  void *user_ctx) {
+  if (!tx) return;
+  tx->pace_wait_fn = fn;
+  tx->pace_wait_ctx = user_ctx;
 }
 
 int zc_video_tx_enable_rio(zc_video_tx_t *tx, uintptr_t connected_udp_sock) {
@@ -300,8 +310,11 @@ static void rio_commit(zc_video_tx_t *tx, zc_rio_state_t *rs) {
 
 void zc_video_tx_destroy(zc_video_tx_t *tx) {
   if (!tx) return;
+  if (tx->history_arena_ready) {
+    zc_pack_destroy(&tx->history_arena);
+    tx->history_arena_ready = false;
+  }
   if (tx->history) {
-    for (uint32_t i = 0; i < tx->history_frames; ++i) free(tx->history[i].data);
     free(tx->history);
     tx->history = NULL;
     tx->history_frames = 0;
@@ -394,50 +407,75 @@ static bool rio_queue_datagram(zc_video_tx_t *tx, const uint8_t *hdr,
 static bool tx_emit(zc_video_tx_t *tx, zc_sock_t sock, const struct sockaddr *dst,
                     int dst_len, const uint8_t *hdr, size_t hdr_len,
                     const uint8_t *payload, size_t payload_len) {
-  bool ok;
+  bool ok = false;
+  size_t wire_bytes = hdr_len + payload_len;
+  if (tx->tx_seal_fn != NULL && !tx->rio_ready &&
+      wire_bytes > 0U && wire_bytes <= sizeof(zc_video_hdr_t) + ZC_FRAG_MTU) {
+    uint8_t pt_buf[sizeof(zc_video_hdr_t) + ZC_FRAG_MTU];
+    uint8_t sealed_buf[sizeof(zc_video_hdr_t) + ZC_FRAG_MTU + 64U];
+    if (hdr_len) memcpy(pt_buf, hdr, hdr_len);
+    if (payload_len) memcpy(pt_buf + hdr_len, payload, payload_len);
+    int slen = tx->tx_seal_fn(tx->tx_seal_ctx, pt_buf, wire_bytes,
+                              sealed_buf, sizeof(sealed_buf));
+    if (slen > 0) {
+      wire_bytes = (size_t)slen;
 #ifdef _WIN32
-  if (tx->rio_ready) {
-    ok = rio_queue_datagram(tx, hdr, hdr_len, payload, payload_len);
+      ok = (dst != NULL && dst_len > 0)
+               ? (sendto(sock, (const char *)sealed_buf, slen, 0, dst, dst_len) == slen)
+               : (send(sock, (const char *)sealed_buf, slen, 0) == slen);
+#else
+      ok = (dst != NULL && dst_len > 0)
+               ? (sendto(sock, sealed_buf, (size_t)slen, 0, dst, (socklen_t)dst_len) == (ssize_t)slen)
+               : (send(sock, sealed_buf, (size_t)slen, 0) == (ssize_t)slen);
+#endif
+    }
   } else {
-    WSABUF bufs[2];
-    DWORD nbufs = 0;
+#ifdef _WIN32
+    if (tx->rio_ready) {
+      ok = rio_queue_datagram(tx, hdr, hdr_len, payload, payload_len);
+    } else {
+      WSABUF bufs[2];
+      DWORD nbufs = 0;
+      if (hdr_len) {
+        bufs[nbufs].buf = (CHAR *)(uintptr_t)hdr;
+        bufs[nbufs].len = (ULONG)hdr_len;
+        nbufs++;
+      }
+      if (payload_len) {
+        bufs[nbufs].buf = (CHAR *)(uintptr_t)payload;
+        bufs[nbufs].len = (ULONG)payload_len;
+        nbufs++;
+      }
+      DWORD sent = 0;
+      ok = nbufs > 0 &&
+           ((dst != NULL && dst_len > 0)
+                ? WSASendTo(sock, bufs, nbufs, &sent, 0, dst, dst_len, NULL, NULL) == 0
+                : WSASend(sock, bufs, nbufs, &sent, 0, NULL, NULL) == 0);
+    }
+#else
+    struct iovec iov[2];
+    size_t niov = 0;
     if (hdr_len) {
-      bufs[nbufs].buf = (CHAR *)(uintptr_t)hdr;
-      bufs[nbufs].len = (ULONG)hdr_len;
-      nbufs++;
+      iov[niov].iov_base = (void *)(uintptr_t)hdr;
+      iov[niov].iov_len = hdr_len;
+      niov++;
     }
     if (payload_len) {
-      bufs[nbufs].buf = (CHAR *)(uintptr_t)payload;
-      bufs[nbufs].len = (ULONG)payload_len;
-      nbufs++;
+      iov[niov].iov_base = (void *)(uintptr_t)payload;
+      iov[niov].iov_len = payload_len;
+      niov++;
     }
-    DWORD sent = 0;
-    ok = nbufs > 0 &&
-         WSASendTo(sock, bufs, nbufs, &sent, 0, dst, dst_len, NULL, NULL) == 0;
-  }
-#else
-  struct iovec iov[2];
-  size_t niov = 0;
-  if (hdr_len) {
-    iov[niov].iov_base = (void *)(uintptr_t)hdr;
-    iov[niov].iov_len = hdr_len;
-    niov++;
-  }
-  if (payload_len) {
-    iov[niov].iov_base = (void *)(uintptr_t)payload;
-    iov[niov].iov_len = payload_len;
-    niov++;
-  }
-  struct msghdr msg;
-  memset(&msg, 0, sizeof(msg));
-  msg.msg_name = (void *)(uintptr_t)dst;
-  msg.msg_namelen = (socklen_t)dst_len;
-  msg.msg_iov = iov;
-  msg.msg_iovlen = niov;
-  ok = niov > 0 && sendmsg(sock, &msg, 0) >= 0;
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = (void *)(uintptr_t)dst;
+    msg.msg_namelen = (socklen_t)dst_len;
+    msg.msg_iov = iov;
+    msg.msg_iovlen = niov;
+    ok = niov > 0 && sendmsg(sock, &msg, 0) >= 0;
 #endif
+  }
   if (ok) {
-    tx->bytes_sent += hdr_len + payload_len;
+    tx->bytes_sent += wire_bytes;
     tx->packets_sent++;
   } else {
     tx->send_errors++;
@@ -488,13 +526,21 @@ static void tx_pace_packet(zc_video_tx_t *tx, uint32_t wire_bytes,
       tx_flush(tx);
       if (wait_us > 50000U) wait_us = 50000U;
       uint64_t t0 = bridge_now_us();
-      if (wait_us >= 2000U) {
+      if (tx->pace_wait_fn != NULL && !tx->pace_wait_active) {
+        tx->pace_wait_active = true;
+        tx->pace_wait_fn(tx->pace_wait_ctx, wait_us);
+        tx->pace_wait_calls++;
+        tx->pace_wait_active = false;
+      }
+      uint64_t cb_elapsed = bridge_now_us() - t0;
+      uint32_t rem_us = (cb_elapsed < wait_us) ? (uint32_t)(wait_us - cb_elapsed) : 0U;
+      if (rem_us >= 2000U) {
 #ifdef _WIN32
-        Sleep(wait_us / 1000U);
+        Sleep(rem_us / 1000U);
 #else
         struct timespec req;
-        req.tv_sec = (time_t)(wait_us / 1000000U);
-        req.tv_nsec = (long)((wait_us % 1000000U) * 1000U);
+        req.tv_sec = (time_t)(rem_us / 1000000U);
+        req.tv_nsec = (long)((rem_us % 1000000U) * 1000U);
         nanosleep(&req, NULL);
 #endif
       }
@@ -593,7 +639,7 @@ static void emit_with_impair(zc_video_tx_t *tx, zc_sock_t sock,
 int zc_video_tx_flush_net(zc_video_tx_t *tx, uintptr_t udp_sock,
                           const void *dst_addr, int dst_addr_len,
                           uint64_t now_us) {
-  if (!tx || !dst_addr) return -1;
+  if (!tx || (!dst_addr && dst_addr_len != 0)) return -1;
   zc_sock_t sock = (zc_sock_t)udp_sock;
   const struct sockaddr *dst = (const struct sockaddr *)dst_addr;
   int flushed = 0;
@@ -616,21 +662,42 @@ int zc_video_tx_send_frame(zc_video_tx_t *tx, uintptr_t udp_sock,
                            uint32_t frame_id, const uint8_t *bitstream,
                            size_t len, bool is_keyframe, uint64_t now_us,
                            bool apply_impair) {
-  if (!tx || !bitstream || len == 0 || !dst_addr) return -1;
+  if (!tx || !bitstream || len == 0 || (!dst_addr && dst_addr_len != 0)) return -1;
   size_t frag_count = (len + ZC_FRAG_MTU - 1U) / ZC_FRAG_MTU;
   if (frag_count > ZC_MAX_FRAGS_PER_FRAME) return -1;
-  if (tx->history) {
+  if (tx->history && tx->history_arena_ready &&
+      len <= (size_t)(tx->history_arena.capacity_bytes - 128U)) {
     zc_tx_history_t *e = &tx->history[frame_id % tx->history_frames];
-    e->valid = false;
-    if (len > e->cap) {
-      uint8_t *d = (uint8_t *)realloc(e->data, len + len / 4U);
-      if (d) {
-        e->data = d;
-        e->cap = len + len / 4U;
-      }
+    if (e->valid && !zc_pack_handle_is_null(e->handle)) {
+      zc_pack_delete(&tx->history_arena, e->handle);
+      e->valid = false;
+      e->handle = zc_pack_handle_null();
     }
-    if (len <= e->cap) {
-      memcpy(e->data, bitstream, len);
+    ZcPackHandle h = zc_pack_insert(&tx->history_arena,
+                                    (uint16_t)(is_keyframe ? 1U : 0U),
+                                    bitstream, (uint32_t)len, NULL, NULL, 0U);
+    for (uint32_t ev = 0U; zc_pack_handle_is_null(h) && ev < tx->history_frames; ++ev) {
+      int32_t oldest_idx = -1;
+      int32_t max_age = -1;
+      for (uint32_t k = 0U; k < tx->history_frames; ++k) {
+        if (!tx->history[k].valid || zc_pack_handle_is_null(tx->history[k].handle)) continue;
+        int32_t age = (int32_t)(frame_id - tx->history[k].frame_id);
+        if (oldest_idx < 0 || age > max_age) {
+          max_age = age;
+          oldest_idx = (int32_t)k;
+        }
+      }
+      if (oldest_idx < 0) break;
+      zc_pack_delete(&tx->history_arena, tx->history[oldest_idx].handle);
+      tx->history[oldest_idx].valid = false;
+      tx->history[oldest_idx].handle = zc_pack_handle_null();
+      tx->history_evictions++;
+      h = zc_pack_insert(&tx->history_arena,
+                         (uint16_t)(is_keyframe ? 1U : 0U),
+                         bitstream, (uint32_t)len, NULL, NULL, 0U);
+    }
+    if (!zc_pack_handle_is_null(h)) {
+      e->handle = h;
       e->len = len;
       e->frame_id = frame_id;
       e->keyframe = is_keyframe;
@@ -691,11 +758,12 @@ int zc_video_tx_send_frame(zc_video_tx_t *tx, uintptr_t udp_sock,
   return 0;
 }
 
-/* Each entry holds a frame of this size from the start, pages touched, so
- * that keeping a frame for retransmission allocates nothing in the send
- * path (frames are tens of KB at 25-50 Mbps; a larger one still grows its
- * entry). */
-#define ZC_HISTORY_ENTRY_BYTES (512U * 1024U)
+/* Bounded pause-free local-compaction TX history arena (zcmath Problem #2).
+ * Tight flat memory (8 MiB at 64 frames vs 32 MiB legacy = 4x RAM reduction)
+ * with <= 32 KiB bounded compaction slides and zero hot-path malloc/realloc. */
+#define ZC_HISTORY_ARENA_MIN_BYTES (4U * 1024U * 1024U)
+#define ZC_HISTORY_ARENA_MAX_BYTES (12U * 1024U * 1024U)
+#define ZC_HISTORY_COMPACT_WINDOW  (32U * 1024U)
 
 int zc_video_tx_enable_history(zc_video_tx_t *tx, uint32_t frames) {
   if (!tx || frames == 0 || tx->history) return -1;
@@ -703,25 +771,66 @@ int zc_video_tx_enable_history(zc_video_tx_t *tx, uint32_t frames) {
   if (!tx->history) return -1;
   tx->history_frames = frames;
   for (uint32_t i = 0; i < frames; ++i) {
-    zc_tx_history_t *e = &tx->history[i];
-    e->data = (uint8_t *)malloc(ZC_HISTORY_ENTRY_BYTES);
-    if (!e->data) break; /* the send path grows it when needed */
-    memset(e->data, 0, ZC_HISTORY_ENTRY_BYTES);
-    e->cap = ZC_HISTORY_ENTRY_BYTES;
+    tx->history[i].handle = zc_pack_handle_null();
   }
+  uint64_t cap64 = (uint64_t)frames * (128ULL * 1024ULL);
+  if (cap64 < ZC_HISTORY_ARENA_MIN_BYTES) cap64 = ZC_HISTORY_ARENA_MIN_BYTES;
+  if (cap64 > ZC_HISTORY_ARENA_MAX_BYTES) cap64 = ZC_HISTORY_ARENA_MAX_BYTES;
+  ZcPackConfig cfg = zc_pack_default_config();
+  cfg.capacity_bytes = (uint32_t)cap64;
+  cfg.max_slots = frames + 16U;
+  cfg.max_edges = 16U;
+  cfg.window_bytes = ZC_HISTORY_COMPACT_WINDOW;
+  cfg.hole_probe_limit = 8U;
+  if (!zc_pack_init(&tx->history_arena, &cfg, NULL)) {
+    free(tx->history);
+    tx->history = NULL;
+    tx->history_frames = 0;
+    return -1;
+  }
+  tx->history_arena_ready = true;
+  tx->history_evictions = 0ULL;
   return 0;
+}
+
+void zc_video_tx_history_stats(const zc_video_tx_t *tx,
+                               uint32_t *out_live_bytes,
+                               uint32_t *out_cap_bytes,
+                               uint64_t *out_max_pause_bytes,
+                               uint64_t *out_holes_coalesced) {
+  if (!tx || !tx->history_arena_ready) {
+    if (out_live_bytes) *out_live_bytes = 0U;
+    if (out_cap_bytes) *out_cap_bytes = 0U;
+    if (out_max_pause_bytes) *out_max_pause_bytes = 0ULL;
+    if (out_holes_coalesced) *out_holes_coalesced = 0ULL;
+    return;
+  }
+  ZcPackStats st = zc_pack_stats(&tx->history_arena);
+  if (out_live_bytes) *out_live_bytes = st.live_bytes;
+  if (out_cap_bytes) *out_cap_bytes = st.capacity_bytes;
+  if (out_max_pause_bytes) *out_max_pause_bytes = st.max_compact_step_bytes;
+  if (out_holes_coalesced) *out_holes_coalesced = st.holes_coalesced;
 }
 
 int zc_video_tx_resend(zc_video_tx_t *tx, uintptr_t udp_sock,
                        const void *dst_addr, int dst_addr_len,
                        uint32_t frame_id, const uint16_t *frags, uint16_t count,
                        uint64_t now_us, bool apply_impair) {
-  if (!tx || !dst_addr || !tx->history) return 0;
+  if (!tx || (!dst_addr && dst_addr_len != 0) || !tx->history || !tx->history_arena_ready) {
+    return 0;
+  }
   const zc_tx_history_t *e = &tx->history[frame_id % tx->history_frames];
-  if (!e->valid || e->frame_id != frame_id) {
+  if (!e->valid || e->frame_id != frame_id ||
+      !zc_pack_is_alive(&tx->history_arena, e->handle)) {
     tx->resend_misses += (count > 0U) ? count : 1U;
     return 0;
   }
+  const ZcPackSlot *sl = &tx->history_arena.slots[e->handle.slot];
+  if (sl->byte_off < 0 || sl->payload_bytes < e->len) {
+    tx->resend_misses += (count > 0U) ? count : 1U;
+    return 0;
+  }
+  uint32_t p_off = zc_pack_payload_off((uint32_t)sl->byte_off, sl->out_degree);
   uint16_t total_frags = (uint16_t)((e->len + ZC_FRAG_MTU - 1U) / ZC_FRAG_MTU);
   uint16_t tail_len = (uint16_t)(e->len - (size_t)(total_frags - 1U) * ZC_FRAG_MTU);
 
@@ -739,19 +848,68 @@ int zc_video_tx_resend(zc_video_tx_t *tx, uintptr_t udp_sock,
   uint64_t cur_us = now_us;
   uint32_t n = (count > 0U) ? count : total_frags;
   int sent = 0;
+  uint8_t frag_buf[ZC_FRAG_MTU];
   for (uint32_t k = 0; k < n; ++k) {
     uint16_t i = (count > 0U) ? frags[k] : (uint16_t)k;
     if (i >= total_frags) continue;
     hdr.frag_idx = i;
     hdr.payload_len = expected_frag_len(i, total_frags, tail_len);
+    memcpy(frag_buf, tx->history_arena.data + p_off + (size_t)i * ZC_FRAG_MTU,
+           hdr.payload_len);
     tx_pace_packet(tx, (uint32_t)(sizeof(hdr) + hdr.payload_len), &cur_us);
-    emit_with_impair(tx, sock, dst, dst_addr_len, &hdr,
-                     e->data + (size_t)i * ZC_FRAG_MTU, cur_us, apply_impair);
+    emit_with_impair(tx, sock, dst, dst_addr_len, &hdr, frag_buf, cur_us, apply_impair);
     sent++;
   }
   tx->frags_resent += (uint64_t)sent;
   tx_flush(tx);
   return sent;
+}
+
+int zc_video_tx_send_tail_probe(zc_video_tx_t *tx, uintptr_t udp_sock,
+                                const void *dst_addr, int dst_addr_len,
+                                uint32_t frame_id, uint64_t now_us,
+                                bool apply_impair) {
+  if (!tx || (!dst_addr && dst_addr_len != 0) || !tx->history ||
+      tx->history_frames == 0U || !tx->history_arena_ready) {
+    return 0;
+  }
+  const zc_tx_history_t *e = &tx->history[frame_id % tx->history_frames];
+  if (!e->valid || e->frame_id != frame_id || e->len == 0U ||
+      !zc_pack_is_alive(&tx->history_arena, e->handle)) {
+    return 0;
+  }
+  const ZcPackSlot *sl = &tx->history_arena.slots[e->handle.slot];
+  if (sl->byte_off < 0 || sl->payload_bytes < e->len) {
+    return 0;
+  }
+  uint32_t p_off = zc_pack_payload_off((uint32_t)sl->byte_off, sl->out_degree);
+  uint16_t total_frags = (uint16_t)((e->len + ZC_FRAG_MTU - 1U) / ZC_FRAG_MTU);
+  if (total_frags == 0U) return 0;
+  uint16_t last_idx = (uint16_t)(total_frags - 1U);
+  uint16_t tail_len = (uint16_t)(e->len - (size_t)last_idx * ZC_FRAG_MTU);
+
+  zc_video_hdr_t hdr;
+  hdr.magic = ZC_VIDEO_MAGIC;
+  hdr.tail_len = tail_len;
+  hdr.frame_id = frame_id;
+  hdr.frag_idx = last_idx;
+  hdr.total_frags = total_frags;
+  hdr.payload_len = tail_len;
+  hdr.flags = e->keyframe ? ZC_VIDEO_FLAG_KEYFRAME : 0U;
+  hdr.parity_count = e->fec_shards;
+
+  uint8_t frag_buf[ZC_FRAG_MTU];
+  memcpy(frag_buf, tx->history_arena.data + p_off + (size_t)last_idx * ZC_FRAG_MTU,
+         tail_len);
+
+  zc_sock_t sock = (zc_sock_t)udp_sock;
+  const struct sockaddr *dst = (const struct sockaddr *)dst_addr;
+  uint64_t cur_us = now_us;
+  tx_pace_packet(tx, (uint32_t)(sizeof(hdr) + hdr.payload_len), &cur_us);
+  emit_with_impair(tx, sock, dst, dst_addr_len, &hdr, frag_buf, cur_us, apply_impair);
+  tx_flush(tx);
+  tx->tail_probes_sent++;
+  return 1;
 }
 
 void zc_video_tx_on_ack(zc_video_tx_t *tx, uint32_t owd_us,
@@ -903,6 +1061,7 @@ static bool rx_start_frame(zc_video_rx_slot_t *s, const zc_video_hdr_t *hdr,
   memset(s->parity_lens, 0, sizeof(s->parity_lens));
   memset(s->frag_present, 0, hdr->total_frags);
   memset(s->frag_lens, 0, hdr->total_frags * sizeof(uint16_t));
+  memset(s->xor_acc, 0, sizeof(s->xor_acc));
   return true;
 }
 
@@ -954,6 +1113,20 @@ static zc_video_rx_slot_t *rx_slot_for(zc_video_rx_t *rx, const zc_video_hdr_t *
   return free_slot;
 }
 
+static void xor_bytes_inplace(uint8_t *dst, const uint8_t *src, size_t len) {
+  size_t i = 0;
+  for (; i + 8U <= len; i += 8U) {
+    uint64_t a, b;
+    memcpy(&a, dst + i, 8U);
+    memcpy(&b, src + i, 8U);
+    a ^= b;
+    memcpy(dst + i, &a, 8U);
+  }
+  for (; i < len; ++i) {
+    dst[i] ^= src[i];
+  }
+}
+
 /* Solve m x m linear system over GF(2^8) to recover up to 4 erased fragments */
 static bool rx_recover_cauchy(zc_video_rx_slot_t *rx, size_t frame_cap) {
   uint16_t missing[ZC_MAX_PARITY_SHARDS];
@@ -966,6 +1139,32 @@ static bool rx_recover_cauchy(zc_video_rx_slot_t *rx, size_t frame_cap) {
   }
   if (m == 0) return true;
   if (rx->parity_received_count < m) return false;
+
+  /* Fast path: single erasure with XOR parity shard 0 present.
+   * Recover in O(1) directly from pre-accumulated xor_acc ^ parity_buf[0]
+   * without rescanning all total_frags fragments from RAM. */
+  if (m == 1U && rx->parity_present[0]) {
+    uint16_t idx = missing[0];
+    uint16_t flen = expected_frag_len(idx, rx->total_frags, rx->tail_len);
+    if ((size_t)idx * ZC_FRAG_MTU + flen > frame_cap) return false;
+    uint8_t *dst = rx->buf + (size_t)idx * ZC_FRAG_MTU;
+    const uint8_t *p0 = rx->parity_buf;
+    size_t k = 0;
+    for (; k + 8U <= flen; k += 8U) {
+      uint64_t a, b;
+      memcpy(&a, rx->xor_acc + k, 8U);
+      memcpy(&b, p0 + k, 8U);
+      a ^= b;
+      memcpy(dst + k, &a, 8U);
+    }
+    for (; k < flen; ++k) {
+      dst[k] = (uint8_t)(rx->xor_acc[k] ^ p0[k]);
+    }
+    rx->frag_present[idx] = 1;
+    rx->frag_lens[idx] = flen;
+    rx->received_data_frags++;
+    return true;
+  }
 
   uint8_t p_used[ZC_MAX_PARITY_SHARDS];
   uint8_t pc = 0;
@@ -1149,23 +1348,39 @@ size_t zc_video_rx_build_nack(zc_video_rx_t *rx, uint8_t *buf, size_t cap) {
   for (uint32_t i = 0; i < ZC_RX_SLOTS; ++i) {
     zc_video_rx_slot_t *s = &rx->slots[i];
     if (!s->used || s->complete) continue;
-    if (rx->now_us - s->first_us < rx->nack_delay_us) continue;
-    if (s->last_nack_us != 0 && rx->now_us - s->last_nack_us < rx->nack_interval_us) continue;
+    if (s->last_nack_us != 0 &&
+        (rx->now_us < s->last_nack_us || rx->now_us - s->last_nack_us < rx->nack_interval_us)) {
+      continue;
+    }
 
-    /* The sender paces a frame out at the link rate, so fragments past the
-     * highest one seen may simply not have been sent yet. While the frame
-     * keeps arriving, only the fragments it skipped are missing (reordering
-     * aside); once it has been silent for nack_delay_us, everything still
-     * absent is: the tail was lost, or the whole frame. */
-    uint64_t last = (s->last_rx_us > s->first_us) ? s->last_rx_us : s->first_us;
-    bool stalled = (rx->now_us - last >= rx->nack_delay_us);
+    bool before_delay = (rx->now_us < s->first_us) || (rx->now_us - s->first_us < rx->nack_delay_us);
+    bool early_nack = false;
     uint16_t upto = s->total_frags;
-    if (!stalled) {
-      if (s->total_frags == 0U || s->highest_frag_seen == 0U) continue;
-      upto = s->highest_frag_seen;
+
+    if (before_delay) {
+      if (s->total_frags == 0U || s->highest_frag_seen < ZC_EARLY_NACK_GAP) continue;
+      uint16_t early_upto = (uint16_t)(s->highest_frag_seen - (ZC_EARLY_NACK_GAP - 1U));
+      if (early_upto > s->total_frags) early_upto = s->total_frags;
       bool gap = false;
-      for (uint16_t f = 0; f < upto && !gap; ++f) gap = !s->frag_present[f];
+      for (uint16_t f = 0; f < early_upto && !gap; ++f) gap = !s->frag_present[f];
       if (!gap) continue;
+      upto = early_upto;
+      early_nack = true;
+    } else {
+      /* The sender paces a frame out at the link rate, so fragments past the
+       * highest one seen may simply not have been sent yet. While the frame
+       * keeps arriving, only the fragments it skipped are missing (reordering
+       * aside); once it has been silent for nack_delay_us, everything still
+       * absent is: the tail was lost, or the whole frame. */
+      uint64_t last = (s->last_rx_us > s->first_us) ? s->last_rx_us : s->first_us;
+      bool stalled = (rx->now_us >= last) && (rx->now_us - last >= rx->nack_delay_us);
+      if (!stalled) {
+        if (s->total_frags == 0U || s->highest_frag_seen == 0U) continue;
+        upto = (s->highest_frag_seen < s->total_frags) ? s->highest_frag_seen : s->total_frags;
+        bool gap = false;
+        for (uint16_t f = 0; f < upto && !gap; ++f) gap = !s->frag_present[f];
+        if (!gap) continue;
+      }
     }
 
     uint16_t count = 0;
@@ -1186,6 +1401,7 @@ size_t zc_video_rx_build_nack(zc_video_rx_t *rx, uint8_t *buf, size_t cap) {
     memcpy(buf + 8, &count, 2);
     s->last_nack_us = rx->now_us ? rx->now_us : 1U;
     rx->nacks_built++;
+    if (early_nack) rx->early_nacks_built++;
     return ZC_NACK_HDR_SZ + (size_t)count * 2U;
   }
   return 0;
@@ -1197,6 +1413,8 @@ int zc_video_rx_feed(zc_video_rx_t *rx, const uint8_t *pkt, size_t pkt_len,
   if (!rx || !pkt) return -1;
   zc_video_hdr_t hdr;
   if (!rx_parse_hdr(pkt, pkt_len, &hdr)) return -1;
+  size_t total_frame_bytes = (size_t)(hdr.total_frags - 1U) * ZC_FRAG_MTU + hdr.tail_len;
+  if (total_frame_bytes > rx->frame_cap) return -2;
 
   if (rx_recently_delivered(rx, hdr.frame_id)) {
     rx->dup_packets_ignored++;
@@ -1257,6 +1475,7 @@ int zc_video_rx_feed(zc_video_rx_t *rx, const uint8_t *pkt, size_t pkt_len,
       size_t dst_off = (size_t)hdr.frag_idx * ZC_FRAG_MTU;
       if (dst_off + hdr.payload_len > rx->frame_cap) return -2;
       memcpy(s->buf + dst_off, payload, hdr.payload_len);
+      xor_bytes_inplace(s->xor_acc, payload, hdr.payload_len);
       s->frag_present[hdr.frag_idx] = 1;
       s->frag_lens[hdr.frag_idx] = hdr.payload_len;
       s->received_data_frags++;
@@ -1334,6 +1553,8 @@ int zc_video_rx_feed_slice(zc_video_rx_t *rx, const uint8_t *pkt, size_t pkt_len
   if (!rx || !pkt || !out_data) return -1;
   zc_video_hdr_t hdr;
   if (!rx_parse_hdr(pkt, pkt_len, &hdr)) return -1;
+  size_t total_frame_bytes = (size_t)(hdr.total_frags - 1U) * ZC_FRAG_MTU + hdr.tail_len;
+  if (total_frame_bytes > rx->frame_cap) return -2;
   if (hdr.total_frags == 1U && hdr.parity_count == 0U &&
       !(hdr.flags & ZC_VIDEO_FLAG_PARITY)) {
     if (hdr.frag_idx != 0U || hdr.payload_len != hdr.tail_len) return -1;

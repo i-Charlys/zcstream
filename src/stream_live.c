@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -23,6 +24,7 @@
 
 #include "gpu_pipeline_win32.h"
 #include "zcrudp_video_bridge.h"
+#include "zc_math_link_ctrl.h"
 #include "zpsync.h"
 
 #include <stdarg.h>
@@ -217,12 +219,19 @@ static void print_usage(const char *exe) {
          "  --fec <0..4>              Cauchy GF(2^8) parity shards (default: 1)\n"
          "  --frames <N>              Stop after N frames (default: 0 = continuous)\n"
          "  --no-rio                  Disable Winsock RIO on sender\n"
+         "  --host <IPv4|auto>        Sender target IP or 'auto' standby; optional target IP on receiver\n"
+         "  --hud / --no-hud          Enable/disable in-stream receiver telemetry HUD (default: on)\n"
          "  --display <idx>           Display index to capture on sender (default: 0)\n"
          "  --input / --no-input      Enable/disable keyboard & mouse forwarding (default: on)\n"
          "  --mouse-mode <abs|rel>    Initial receiver mouse mode (default: abs)\n"
          "  --gamepad / --no-gamepad  Enable/disable gamepad forwarding (default: on)\n"
          "  --audio / --no-audio      Enable/disable host system audio -> client (default: on)\n"
          "  --mic / --no-mic          Enable/disable client mic -> host playback (default: off)\n"
+         "  --clipboard / --no-clipboard Enable/disable bidirectional clipboard sync (default: on)\n"
+         "  --fullscreen / --no-fullscreen Start receiver window in borderless/WM fullscreen (default: off)\n"
+         "  --no-beacon               Disable LAN auto-discovery beacon on sender control port\n"
+         "  --zcmath / --no-zcmath    Enable/disable zcmath Brualdi-Lyapunov FEC/link ctrl (default: on)\n"
+         "  --zcmath-rc / --no-zcmath-rc  Enable/disable Hahn-Weil causal Zcvid QP controller (default: off)\n"
          "  --audio-out <dev>         Audio output/loopback device id/index (default: default)\n"
          "  --audio-in <dev>          Microphone input device id/index (default: default)\n"
          "  --zpsync <secret>         Enable ZPSync P2P NAT traversal with shared secret\n"
@@ -244,9 +253,47 @@ typedef struct {
   bool gamepad_enabled;
   bool audio_enabled;
   bool mic_enabled;
+  bool clipboard_enabled;
+  bool fullscreen;
+  bool beacon_enabled;
+  bool hud_enabled;
+  bool zcmath_link_ctrl;
+  bool zcmath_rc;
   const char *audio_out;
   const char *audio_in;
 } periph_opts_t;
+
+static const char *zc_host_os_arch(void) {
+#if defined(_WIN32)
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return "windows-arm64";
+#else
+  return "windows-x64";
+#endif
+#elif defined(__APPLE__)
+#if defined(__aarch64__) || defined(__arm64__)
+  return "macos-arm64";
+#else
+  return "macos-x64";
+#endif
+#else
+#if defined(__aarch64__)
+  return "linux-arm64";
+#elif defined(__riscv)
+  return "linux-riscv64";
+#else
+  return "linux-x64";
+#endif
+#endif
+}
+
+static const char *zc_codec_name_str(stream_codec_t c) {
+  switch (c) {
+    case CODEC_NVENC: return "nvenc";
+    case CODEC_PYROWAVE: return "pyrowave";
+    default: return "zcvid";
+  }
+}
 
 typedef struct {
   const char *secret;
@@ -277,6 +324,8 @@ static int zp_connect_peer(const zpsync_stream_opts_t *opts, zpsync_result_s *ou
   cfg.disable_sentinel = opts->disable_sentinel;
   cfg.force_birthday = opts->force_birthday;
   cfg.birthday_sockets = ZPSYNC_BIRTHDAY_DEFAULT_SOCKETS;
+  cfg.dht_timeout_ms = 20000U;
+  cfg.punch_timeout_ms = 15000U;
 
   log_out("[ZPSYNC] Connecting (%s)...\n",
           cfg.manual_peer_ip ? cfg.manual_peer_ip : "Mainline DHT + STUN");
@@ -294,7 +343,120 @@ static int zp_connect_peer(const zpsync_stream_opts_t *opts, zpsync_result_s *ou
           (unsigned)out_res->peer_port,
           (unsigned)out_res->rtt_ms,
           out_res->pfs_enabled ? "X25519" : "PSK");
+  log_out("[ZPSYNC] E2E Crypto: %s\n", zpsync_suite_name(out_res->active_suite));
   return 0;
+}
+
+/* Thread-safe AEAD seal/open guard shared across video, control, HID and audio threads. */
+typedef struct {
+  bool active;
+  rudp_crypto_ctx_s *ctx;
+  uint64_t rx_auth_drops;
+#ifdef _WIN32
+  CRITICAL_SECTION mu;
+#else
+  pthread_mutex_t mu;
+#endif
+} zp_crypto_guard_t;
+
+static void zp_guard_init(zp_crypto_guard_t *g, bool active, rudp_crypto_ctx_s *ctx) {
+  memset(g, 0, sizeof(*g));
+  g->active = active;
+  g->ctx = ctx;
+#ifdef _WIN32
+  InitializeCriticalSection(&g->mu);
+#else
+  pthread_mutex_init(&g->mu, NULL);
+#endif
+}
+
+static void zp_guard_destroy(zp_crypto_guard_t *g) {
+#ifdef _WIN32
+  DeleteCriticalSection(&g->mu);
+#else
+  pthread_mutex_destroy(&g->mu);
+#endif
+}
+
+static void zp_guard_lock(zp_crypto_guard_t *g) {
+#ifdef _WIN32
+  EnterCriticalSection(&g->mu);
+#else
+  pthread_mutex_lock(&g->mu);
+#endif
+}
+
+static void zp_guard_unlock(zp_crypto_guard_t *g) {
+#ifdef _WIN32
+  LeaveCriticalSection(&g->mu);
+#else
+  pthread_mutex_unlock(&g->mu);
+#endif
+}
+
+static int zp_tx_seal_cb(void *user_ctx, const uint8_t *pt, size_t pt_len,
+                         uint8_t *out_wire, size_t out_cap) {
+  zp_crypto_guard_t *g = (zp_crypto_guard_t *)user_ctx;
+  if (!g || !g->active || !g->ctx) return -1;
+  zp_guard_lock(g);
+  int slen = rudp_crypto_seal(g->ctx, NULL, 0, pt, pt_len, out_wire, out_cap);
+  zp_guard_unlock(g);
+  return slen;
+}
+
+static int zp_send_pkt(zp_crypto_guard_t *g, zc_sock_t sock, bool connected,
+                       const struct sockaddr_in *dst, const uint8_t *buf, size_t len) {
+  if (sock == ZC_INVALID_SOCK || !buf || len == 0U) return -1;
+  if (g && g->active && g->ctx) {
+    if (len > 4200U) return -1;
+    uint8_t wire[4200U + RUDP_CRYPTO_OVERHEAD_BYTES];
+    zp_guard_lock(g);
+    int slen = rudp_crypto_seal(g->ctx, NULL, 0, buf, len, wire, sizeof(wire));
+    zp_guard_unlock(g);
+    if (slen <= 0) return -1;
+    return send(sock, (const char *)wire, slen, 0);
+  }
+  if (connected || !dst) {
+    return send(sock, (const char *)buf, (int)len, 0);
+  }
+  return sendto(sock, (const char *)buf, (int)len, 0,
+                (const struct sockaddr *)dst, (int)sizeof(*dst));
+}
+
+/* Receives next datagram; returns >0 plaintext length, 0 if discarded/handshake, -1 if socket empty/error. */
+static int zp_recv_pkt(zp_crypto_guard_t *g, zc_sock_t sock, bool connected,
+                       const uint8_t *zp_base_key, bool have_base_key,
+                       struct sockaddr_in *out_src, zc_socklen_t *out_src_len,
+                       uint8_t *out_buf, size_t out_cap) {
+  uint8_t raw[4352];
+  size_t raw_cap = (out_cap < sizeof(raw)) ? out_cap : sizeof(raw);
+  zc_socklen_t sl = (zc_socklen_t)sizeof(*out_src);
+  int rlen = connected
+                 ? recv(sock, (char *)raw, (int)raw_cap, 0)
+                 : recvfrom(sock, (char *)raw, (int)raw_cap, 0,
+                            (struct sockaddr *)out_src, &sl);
+  if (out_src_len) *out_src_len = sl;
+  if (rlen <= 0) return -1;
+
+  if (g && g->active && g->ctx) {
+    zp_guard_lock(g);
+    int plen = rudp_crypto_open(g->ctx, NULL, 0, raw, (size_t)rlen, out_buf, out_cap);
+    zp_guard_unlock(g);
+    if (plen >= 0) return plen;
+    if (have_base_key && rlen == (int)ZPSYNC_HS_WIRE_BYTES) {
+      zpsync_hs_msg_s hs_tmp;
+      if (zpsync_hs_open(zp_base_key, raw, (size_t)rlen, &hs_tmp) == 0) {
+        return 0; /* discard residual handshake packet */
+      }
+    }
+    /* Non-crypto plaintext fallback check: NEVER accept unencrypted video/control when ZPSync E2E is active. */
+    g->rx_auth_drops++;
+    return 0;
+  }
+
+  if ((size_t)rlen > out_cap) return 0;
+  memcpy(out_buf, raw, (size_t)rlen);
+  return rlen;
 }
 
 static gpu_pipeline_t *create_pipeline(stream_codec_t codec, uint32_t width,
@@ -318,10 +480,69 @@ static gpu_pipeline_t *create_pipeline(stream_codec_t codec, uint32_t width,
                              info);
   }
   if (rc != 0) {
-    fprintf(stderr, "gpu_pipeline_create failed (%d)\n", rc);
+    log_err("gpu_pipeline_create failed (%d)\n", rc);
     return NULL;
   }
   return gpu;
+}
+
+static inline void zc_atomic_store_bool_rel(
+#ifdef _WIN32
+    volatile LONG *flag,
+#else
+    bool *flag,
+#endif
+    bool val) {
+#ifdef _WIN32
+  MemoryBarrier();
+  InterlockedExchange(flag, val ? 1L : 0L);
+#else
+  __atomic_store_n(flag, val, __ATOMIC_RELEASE);
+#endif
+}
+
+static inline bool zc_atomic_load_bool_acq(
+#ifdef _WIN32
+    const volatile LONG *flag
+#else
+    const bool *flag
+#endif
+) {
+#ifdef _WIN32
+  bool v = InterlockedCompareExchange((volatile LONG *)flag, 0L, 0L) != 0L;
+  MemoryBarrier();
+  return v;
+#else
+  return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline uint64_t zc_atomic_inc_u64(
+#ifdef _WIN32
+    volatile LONGLONG *v
+#else
+    uint64_t *v
+#endif
+) {
+#ifdef _WIN32
+  return (uint64_t)InterlockedIncrement64(v);
+#else
+  return __atomic_add_fetch(v, 1ULL, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline uint64_t zc_atomic_load_u64(
+#ifdef _WIN32
+    const volatile LONGLONG *v
+#else
+    const uint64_t *v
+#endif
+) {
+#ifdef _WIN32
+  return (uint64_t)InterlockedCompareExchange64((volatile LONGLONG *)v, 0LL, 0LL);
+#else
+  return __atomic_load_n(v, __ATOMIC_RELAXED);
+#endif
 }
 
 /* What the receiver sends back on the control port (video port + 1):
@@ -342,64 +563,114 @@ typedef struct {
   stream_codec_t codec;
   bool apply_impair;
   bool use_connected_sock;
+  bool auto_listen;
+  bool client_attached;
+  uint64_t last_client_activity_us;
+#ifdef _WIN32
+  volatile LONG client_attached_atomic;
+#else
+  bool client_attached_atomic;
+#endif
+  zp_crypto_guard_t *zp_guard;
   bool peer_reads_ec;
   uint32_t peer_caps;
   uint32_t resync_kf_frames;
   uint64_t frame_send_us[256];
   uint64_t nacks_received;
   uint64_t resyncs;
-  /* Adaptive FEC: no parity while the receiver reports no loss; the
-   * configured parity from the first retransmission request on, dropped
-   * again after ZCVID_FEC_QUIET_US without one. */
+  /* Adaptive FEC: legacy binary trigger when zcmath link ctrl is disabled,
+   * or zcmath Brualdi-Lyapunov + Tool 8 U_G graduated equilibrium when on. */
   uint8_t fec_cfg;
   uint64_t last_loss_us;
+  zc_math_link_ctrl_t math_ctrl;
+  uint64_t math_wire_mark;
+  uint64_t math_video_acc;
+  bool math_rc_enabled;
   /* Peripherals (HID/Gamepad/Mic injection & loopback audio counters) */
   zc_input_injector_t *inj;
   zc_audio_ring_t *mic_ring;
   uint64_t hid_events_rx;
   uint64_t gp_updates_rx;
+#ifdef _WIN32
+  volatile LONGLONG audio_pkts_tx;
+#else
   uint64_t audio_pkts_tx;
+#endif
   uint64_t mic_pkts_rx;
+  /* Clipboard sync + LAN auto-discovery beacon */
+  bool clipboard_enabled;
+  bool beacon_enabled;
+  bool zp_have_base_key;
+  uint8_t zp_base_key[ZPSYNC_KEY_BYTES];
+  uint16_t video_port;
+  uint32_t width;
+  uint32_t height;
+  uint32_t fps;
+  uint32_t clip_seq;
+  uint64_t last_clip_poll_us;
+  char last_clip[ZC_CLIPBOARD_MAX_BYTES + 1U];
 } sender_ctrl_t;
 
 #define ZCVID_FEC_QUIET_US 2000000ULL
 
-static void sender_note_loss(sender_ctrl_t *c) {
-  c->last_loss_us = qpc_now_us();
+static void sender_note_loss(sender_ctrl_t *c, uint32_t lost_frags) {
+  uint64_t now_us = qpc_now_us();
+  c->last_loss_us = now_us;
+  if (c->math_ctrl.enabled) {
+    zc_math_link_ctrl_on_nack(&c->math_ctrl, lost_frags, now_us);
+    return;
+  }
   if (c->tx->fec_shards != c->fec_cfg) {
     c->tx->fec_shards = c->fec_cfg;
-    printf("[SENDER] loss reported: FEC on (%u parity shard%s per frame)\n",
-           (unsigned)c->fec_cfg, c->fec_cfg > 1U ? "s" : "");
-    fflush(stdout);
+    log_out("[SENDER] loss reported: FEC on (%u parity shard%s per frame)\n",
+            (unsigned)c->fec_cfg, c->fec_cfg > 1U ? "s" : "");
   }
 }
 
-static void sender_fec_tick(sender_ctrl_t *c) {
+static void sender_fec_tick(sender_ctrl_t *c, size_t video_bytes_sent) {
+  if (c->math_ctrl.enabled) {
+    uint64_t now_us = qpc_now_us();
+    c->math_video_acc += (uint64_t)video_bytes_sent;
+    uint64_t wire_delta = (c->tx->bytes_sent >= c->math_wire_mark)
+                              ? (c->tx->bytes_sent - c->math_wire_mark)
+                              : 0ULL;
+    uint8_t next_fec = c->tx->fec_shards;
+    (void)zc_math_link_ctrl_step(&c->math_ctrl, now_us, c->tx->packets_sent,
+                                 wire_delta, c->math_video_acc, &next_fec);
+    if (wire_delta >= 4096ULL) {
+      c->math_wire_mark = c->tx->bytes_sent;
+      c->math_video_acc = 0ULL;
+    }
+    if (next_fec != c->tx->fec_shards) {
+      c->tx->fec_shards = next_fec;
+      log_out("[ZCMATH] FEC -> %u/%u shards (loss=%.2f%%, U_G certs=%llu)\n",
+              (unsigned)next_fec, (unsigned)c->math_ctrl.fec_max,
+              c->math_ctrl.loss_ewma * 100.0,
+              (unsigned long long)c->math_ctrl.ug_cert_total);
+    }
+    return;
+  }
   if (c->tx->fec_shards != 0U && qpc_now_us() - c->last_loss_us > ZCVID_FEC_QUIET_US) {
     c->tx->fec_shards = 0U;
-    printf("[SENDER] no loss for %llu s: FEC off\n",
-           (unsigned long long)(ZCVID_FEC_QUIET_US / 1000000ULL));
-    fflush(stdout);
+    log_out("[SENDER] no loss for %llu s: FEC off\n",
+            (unsigned long long)(ZCVID_FEC_QUIET_US / 1000000ULL));
   }
 }
 
 static void sender_audio_pkt_cb(const uint8_t *pkt, size_t pkt_len, void *ud) {
   sender_ctrl_t *c = (sender_ctrl_t *)ud;
-  if (!c || c->audio_tx_sock == ZC_INVALID_SOCK) return;
-  if (c->use_connected_sock) {
-    send(c->audio_tx_sock, (const char *)pkt, (int)pkt_len, 0);
-  } else {
-    sendto(c->audio_tx_sock, (const char *)pkt, (int)pkt_len, 0,
-           (const struct sockaddr *)&c->dst_addr, (int)sizeof(c->dst_addr));
+  if (!c || c->audio_tx_sock == ZC_INVALID_SOCK ||
+      !zc_atomic_load_bool_acq(&c->client_attached_atomic)) {
+    return;
   }
-  c->audio_pkts_tx++;
+  (void)zp_send_pkt(c->zp_guard, c->audio_tx_sock, c->use_connected_sock,
+                    &c->dst_addr, pkt, pkt_len);
+  (void)zc_atomic_inc_u64(&c->audio_pkts_tx);
 }
 
 static void sender_poll_ctrl(sender_ctrl_t *c) {
   if (c->ctrl_sock == ZC_INVALID_SOCK) return;
-  uint8_t cbuf[ZC_AUDIO_MAX_PKT_SIZE > (ZC_NACK_HDR_SZ + 2U * ZC_NACK_MAX_FRAGS + 16U)
-                   ? ZC_AUDIO_MAX_PKT_SIZE
-                   : (ZC_NACK_HDR_SZ + 2U * ZC_NACK_MAX_FRAGS + 16U)];
+  uint8_t cbuf[4352];
   bool sync_req = false;
   for (;;) {
     if (c->use_connected_sock) {
@@ -416,10 +687,102 @@ static void sender_poll_ctrl(sender_ctrl_t *c) {
       if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) break;
 #endif
     }
-    int clen = c->use_connected_sock
-                   ? recv(c->ctrl_sock, (char *)cbuf, sizeof(cbuf), 0)
-                   : recvfrom(c->ctrl_sock, (char *)cbuf, sizeof(cbuf), 0, NULL, NULL);
-    if (clen < 4) break;
+    struct sockaddr_in src_addr;
+    memset(&src_addr, 0, sizeof(src_addr));
+    zc_socklen_t src_len = (zc_socklen_t)sizeof(src_addr);
+    int clen = zp_recv_pkt(c->zp_guard, c->ctrl_sock, c->use_connected_sock,
+                           c->zp_base_key, c->zp_have_base_key,
+                           &src_addr, &src_len, cbuf, sizeof(cbuf));
+    if (clen < 0) break;
+    if (clen < 4) continue;
+    if (!c->use_connected_sock && c->beacon_enabled && clen >= 7 &&
+        memcmp(cbuf, "ZCDISC?", 7) == 0 && src_len == (zc_socklen_t)sizeof(src_addr)) {
+      char hname[96] = "zcstream-host";
+      if (gethostname(hname, sizeof(hname) - 1U) != 0 || hname[0] == '\0') {
+        snprintf(hname, sizeof(hname), "zcstream-host");
+      }
+      hname[sizeof(hname) - 1U] = '\0';
+      for (char *q = hname; *q; ++q) {
+        if (*q == '|' || *q == '\r' || *q == '\n') *q = '_';
+      }
+      char rsp[256];
+      int rlen = snprintf(rsp, sizeof(rsp), "ZCHOST|%s|%s|%s|%u|%u|%u|%u",
+                          hname, zc_host_os_arch(), zc_codec_name_str(c->codec),
+                          (unsigned)c->width, (unsigned)c->height,
+                          (unsigned)c->fps, (unsigned)c->video_port);
+      if (rlen > 0 && rlen < (int)sizeof(rsp)) {
+        sendto(c->ctrl_sock, rsp, rlen, 0, (const struct sockaddr *)&src_addr, (int)src_len);
+      }
+      continue;
+    }
+    if (!c->use_connected_sock && memcmp(cbuf, "ZCHI", 4) == 0 && clen >= 8 &&
+        src_len == (zc_socklen_t)sizeof(src_addr)) {
+      uint16_t rx_port = 0;
+      memcpy(&rx_port, cbuf + 4, 2);
+      if (rx_port == 0U) rx_port = c->video_port;
+      c->dst_addr = src_addr;
+      c->dst_addr.sin_port = htons(rx_port);
+      c->last_client_activity_us = qpc_now_us();
+      if (!c->client_attached) {
+        c->client_attached = true;
+        zc_atomic_store_bool_rel(&c->client_attached_atomic, true);
+        c->resync_kf_frames = 4U;
+        if (c->codec == CODEC_ZCVID) gpu_pipeline_zcvid_request_keyframe(c->gpu);
+        char ip_s[64] = "client";
+        inet_ntop(AF_INET, &c->dst_addr.sin_addr, ip_s, sizeof(ip_s));
+        log_out("[SENDER] Client attached: %s:%u\n", ip_s, (unsigned)rx_port);
+      }
+      sendto(c->ctrl_sock, "ZCHB", 4, 0, (const struct sockaddr *)&src_addr, (int)src_len);
+      continue;
+    }
+    if (memcmp(cbuf, "ZCBY", 4) == 0) {
+      if (c->auto_listen && c->client_attached) {
+        c->client_attached = false;
+        zc_atomic_store_bool_rel(&c->client_attached_atomic, false);
+        log_out("[SENDER] Client detached — returning to standby\n");
+      }
+      continue;
+    }
+    if (memcmp(cbuf, "ZCPG", 4) == 0 && clen >= 12) {
+      c->last_client_activity_us = qpc_now_us();
+      memcpy(cbuf, "ZCPN", 4);
+      if (c->use_connected_sock) {
+        (void)zp_send_pkt(c->zp_guard, c->ctrl_sock, true, NULL, cbuf, 12U);
+      } else {
+        struct sockaddr_in pong_dst = src_addr;
+        if (pong_dst.sin_family != AF_INET) {
+          pong_dst = c->dst_addr;
+        }
+        (void)zp_send_pkt(NULL, c->ctrl_sock, false, &pong_dst, cbuf, 12U);
+      }
+      continue;
+    }
+    if (memcmp(cbuf, "ZCMO", 4) == 0 && clen >= 8) {
+      uint32_t disp = 0U;
+      memcpy(&disp, cbuf + 4, 4);
+      c->last_client_activity_us = qpc_now_us();
+      if (gpu_pipeline_switch_display(c->gpu, disp) == 0) {
+        if (c->inj) zc_input_injector_set_display(c->inj, disp);
+        c->resync_kf_frames = 4U;
+        if (c->codec == CODEC_ZCVID) gpu_pipeline_zcvid_request_keyframe(c->gpu);
+        log_out("[SENDER] Switched capture display to #%u\n", (unsigned)disp);
+      }
+      continue;
+    }
+    if (!c->client_attached) continue;
+    c->last_client_activity_us = qpc_now_us();
+    if (memcmp(cbuf, ZC_CLIPBOARD_MAGIC, 4) == 0) {
+      if (c->clipboard_enabled) {
+        uint32_t cseq = 0;
+        char ctxt[ZC_CLIPBOARD_MAX_BYTES + 1U];
+        if (zc_clipboard_unpack(cbuf, (size_t)clen, &cseq, ctxt, sizeof(ctxt)) >= 0 &&
+            ctxt[0] != '\0' && strcmp(ctxt, c->last_clip) != 0) {
+          snprintf(c->last_clip, sizeof(c->last_clip), "%s", ctxt);
+          (void)zc_clipboard_set_text(ctxt);
+        }
+      }
+      continue;
+    }
     if (memcmp(cbuf, ZC_INPUT_MAGIC, 4) == 0) {
       zc_input_event_t ev;
       if (c->inj && zc_input_unpack(cbuf, (size_t)clen, &ev) == 0) {
@@ -457,6 +820,7 @@ static void sender_poll_ctrl(sender_ctrl_t *c) {
         uint32_t owd_us = (uint32_t)((now_us - sent_us) / 2ULL);
         if (owd_us == 0U) owd_us = 1U;
         zc_video_tx_on_ack(c->tx, owd_us, ack_bytes, 0U);
+        zc_math_link_ctrl_on_rtt(&c->math_ctrl, (double)owd_us / 500.0);
       }
     } else if (memcmp(cbuf, "ZCEC", 4) == 0 && c->codec == CODEC_ZCVID) {
       if (clen >= 8) {
@@ -485,19 +849,17 @@ static void sender_poll_ctrl(sender_ctrl_t *c) {
           c->resync_kf_frames = 4U;
           gpu_pipeline_zcvid_request_keyframe(c->gpu);
         }
-        printf("[SENDER] receiver decodes quarter-pel: %s, transform: %s, tq-ec-v3: %s, dct8-v4: %s, mv16: %s\n",
-               (caps & 1U) ? "on" : "off", (caps & 2U) ? "on" : "off",
-               (caps & 4U) ? "on" : "off", (caps & 8U) ? "on" : "off",
-               (caps & 16U) ? "on" : "off");
-        fflush(stdout);
+        log_out("[SENDER] receiver decodes quarter-pel: %s, transform: %s, tq-ec-v3: %s, dct8-v4: %s, mv16: %s, zcrb: %s\n",
+                (caps & 1U) ? "on" : "off", (caps & 2U) ? "on" : "off",
+                (caps & 4U) ? "on" : "off", (caps & 8U) ? "on" : "off",
+                (caps & 16U) ? "on" : "off", (caps & 32U) ? "on" : "off");
       }
       if (!c->peer_reads_ec) {
         c->peer_reads_ec = true;
         bool allow_ec = ((caps & 2U) == 0U) || ((caps & 4U) != 0U);
         gpu_pipeline_zcvid_set_entropy(c->gpu, allow_ec);
-        printf("[SENDER] receiver accepts range-coded records: %s\n",
-               allow_ec ? "enabled" : "plain-packed fallback (legacy peer)");
-        fflush(stdout);
+        log_out("[SENDER] receiver accepts range-coded records: %s\n",
+                allow_ec ? "enabled" : "plain-packed fallback (legacy peer)");
       }
     } else if (memcmp(cbuf, ZC_NACK_MAGIC, 4) == 0 && clen >= (int)ZC_NACK_HDR_SZ) {
       uint32_t frame_id = 0;
@@ -508,7 +870,7 @@ static void sender_poll_ctrl(sender_ctrl_t *c) {
         uint16_t frags[ZC_NACK_MAX_FRAGS];
         memcpy(frags, cbuf + ZC_NACK_HDR_SZ, (size_t)count * 2U);
         c->nacks_received++;
-        sender_note_loss(c);
+        sender_note_loss(c, count ? (uint32_t)count : 1U);
         /* No delay sample from a frame that needed a retransmission (Karn):
          * its ack comes after the recovery, which is not queueing delay. */
         c->frame_send_us[frame_id & 255U] = 0ULL;
@@ -520,12 +882,18 @@ static void sender_poll_ctrl(sender_ctrl_t *c) {
       }
     }
   }
-  if (sync_req) sender_note_loss(c);
+  if (sync_req) sender_note_loss(c, 1U);
   if (sync_req && c->codec == CODEC_ZCVID) {
     c->resyncs++;
     c->resync_kf_frames = 4U;
     gpu_pipeline_zcvid_request_keyframe(c->gpu);
   }
+}
+
+static void sender_pace_wait_cb(void *ud, uint32_t wait_us) {
+  (void)wait_us;
+  sender_ctrl_t *c = (sender_ctrl_t *)ud;
+  if (c) sender_poll_ctrl(c);
 }
 
 static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
@@ -542,8 +910,13 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
   if (!gpu) return 1;
 
   bool zp_active = (zp_opts && zp_opts->secret && zp_opts->secret[0] != '\0');
+  bool auto_listen = (!zp_active &&
+                      (!host || host[0] == '\0' || strcmp(host, "auto") == 0 ||
+                       strcmp(host, "listen") == 0 || strcmp(host, "0.0.0.0") == 0));
   zpsync_result_s zp_res;
   memset(&zp_res, 0, sizeof(zp_res));
+  zp_crypto_guard_t zp_guard;
+  zp_guard_init(&zp_guard, false, NULL);
 
   struct sockaddr_in dst_addr;
   memset(&dst_addr, 0, sizeof(dst_addr));
@@ -552,10 +925,13 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
 
   if (zp_active) {
     if (zp_connect_peer(zp_opts, &zp_res) != 0) {
+      zp_guard_destroy(&zp_guard);
       gpu_pipeline_destroy(gpu);
       return 1;
     }
     tx_sock = (zc_sock_t)zp_res.sock;
+    zp_guard.active = true;
+    zp_guard.ctx = &zp_res.crypto;
     int sndbuf = 8 * 1024 * 1024;
     int rcvbuf = 8 * 1024 * 1024;
     setsockopt(tx_sock, SOL_SOCKET, SO_SNDBUF, (const char *)&sndbuf, sizeof(sndbuf));
@@ -564,14 +940,15 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
   } else {
     dst_addr.sin_family = AF_INET;
     dst_addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, host, &dst_addr.sin_addr) != 1) {
+    if (!auto_listen && inet_pton(AF_INET, host, &dst_addr.sin_addr) != 1) {
       fprintf(stderr, "Invalid --host IPv4 address: %s\n", host);
+      zp_guard_destroy(&zp_guard);
       gpu_pipeline_destroy(gpu);
       return 1;
     }
 
 #ifdef _WIN32
-    if (use_rio) {
+    if (use_rio && !auto_listen) {
       tx_sock = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0,
                            WSA_FLAG_REGISTERED_IO);
       if (tx_sock != ZC_INVALID_SOCK) {
@@ -594,6 +971,7 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
       tx_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
       if (tx_sock == ZC_INVALID_SOCK) {
         fprintf(stderr, "socket() failed: %d\n", zc_sock_err());
+        zp_guard_destroy(&zp_guard);
         gpu_pipeline_destroy(gpu);
         return 1;
       }
@@ -613,10 +991,14 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
                        qpc_now_us()) != 0) {
     fprintf(stderr, "zc_video_tx_init failed\n");
     free(tx);
+    zp_guard_destroy(&zp_guard);
     if (zp_active) zpsync_close(&zp_res);
     else zc_closesocket(tx_sock);
     gpu_pipeline_destroy(gpu);
     return 1;
+  }
+  if (zp_active) {
+    zc_video_tx_set_tx_seal(tx, zp_tx_seal_cb, &zp_guard);
   }
 
 #ifdef _WIN32
@@ -626,42 +1008,52 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
       zc_closesocket(tx_sock);
       tx_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
       if (tx_sock == ZC_INVALID_SOCK) {
-        fprintf(stderr, "fallback socket() failed\n");
+        log_err("fallback socket() failed: %d\n", zc_sock_err());
         zc_video_tx_destroy(tx);
         free(tx);
         gpu_pipeline_destroy(gpu);
         return 1;
       }
+      int sndbuf = 8 * 1024 * 1024;
+      setsockopt(tx_sock, SOL_SOCKET, SO_SNDBUF, (const char *)&sndbuf, sizeof(sndbuf));
     }
   }
 #endif
 
-  printf("=== zcrudp_stream SENDER ===\n");
+  log_out("=== zcrudp_stream SENDER ===\n");
   if (zp_active) {
-    printf("Target   : ZPSync (%s, %u -> %u) | RIO=OFF | FEC=%u shards\n",
-           zpsync_path_name(zp_res.active_path), (unsigned)zp_res.local_port,
-           (unsigned)zp_res.peer_port, (unsigned)fec_shards);
+    log_out("Target   : ZPSync (%s, %u -> %u) | RIO=OFF | FEC=%u shards | E2E=%s\n",
+            zpsync_path_name(zp_res.active_path), (unsigned)zp_res.local_port,
+            (unsigned)zp_res.peer_port, (unsigned)fec_shards,
+            zpsync_suite_name(zp_res.active_suite));
+  } else if (auto_listen) {
+    log_out("Target   : Standby/Auto (listen :%u, ctrl :%u) | RIO=OFF | FEC=%u shards\n",
+            (unsigned)port, (unsigned)(port + 1U), (unsigned)fec_shards);
   } else {
-    printf("Target   : %s:%u | RIO=%s | FEC=%u shards\n", host, (unsigned)port,
-           rio_enabled ? "ON" : "OFF", (unsigned)fec_shards);
+    log_out("Target   : %s:%u | RIO=%s | FEC=%u shards\n", host, (unsigned)port,
+            rio_enabled ? "ON" : "OFF", (unsigned)fec_shards);
   }
-  printf("Adapter  : %s\n", info.adapter_name);
-  printf("Encoder  : %s (%ux%u @ %u fps, %.1f Mbps)\n", info.encoder_name,
-         width, height, fps, (double)bitrate_bps / 1e6);
-  printf("Capture  : %s\n",
-         info.using_desktop_dup ? "DXGI Desktop Duplication" : "Synthetic fallback");
-  fflush(stdout);
+  log_out("Adapter  : %s\n", info.adapter_name);
+  log_out("Encoder  : %s (%ux%u @ %u fps, %.1f Mbps)\n", info.encoder_name,
+          width, height, fps, (double)bitrate_bps / 1e6);
+  log_out("Capture  : %s\n",
+#ifdef _WIN32
+          info.using_desktop_dup ? "DXGI Desktop Duplication" : "Synthetic fallback"
+#else
+          info.using_desktop_dup ? "X11 Desktop Capture" : "Synthetic fallback"
+#endif
+  );
 
   /* Lost fragments are sent again on request: keep ~0.5 s of frames (64 at
    * <=120 Hz, scaling up to 240 at 480 Hz so high-Hz NACKs never miss history). */
   uint32_t history_frames = (fps >= 128U) ? (fps / 2U) : 64U;
   if (history_frames > 256U) history_frames = 256U;
   if (zc_video_tx_enable_history(tx, history_frames) != 0) {
-    fprintf(stderr, "retransmission history unavailable\n");
+    log_err("retransmission history unavailable\n");
   }
   if (apply_impair) {
-    printf("Simulated: %d%% loss, %d%% bursts of %d\n", impair.loss_pct,
-           impair.burst_prob_pct, impair.burst_len);
+    log_out("Simulated: %d%% loss, %d%% bursts of %d\n", impair.loss_pct,
+            impair.burst_prob_pct, impair.burst_len);
   }
 
   zc_sock_t ctrl_sock = ZC_INVALID_SOCK;
@@ -697,6 +1089,8 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
   uint64_t next_tick_us = qpc_now_us();
   uint64_t last_report_us = next_tick_us;
   uint64_t frames_sent = 0;
+  uint64_t last_frame_tx_end_us = 0ULL;
+  uint64_t last_frame_sent_probed = 0ULL;
   size_t last_frame_len = 0; /* for the tail probe */
   uint64_t bytes_period = 0;
   uint64_t frames_period = 0;
@@ -714,6 +1108,11 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
   ctl.codec = codec;
   ctl.apply_impair = apply_impair;
   ctl.use_connected_sock = zp_active;
+  ctl.auto_listen = auto_listen;
+  ctl.client_attached = !auto_listen;
+  ctl.last_client_activity_us = qpc_now_us();
+  zc_atomic_store_bool_rel(&ctl.client_attached_atomic, !auto_listen);
+  ctl.zp_guard = &zp_guard;
   /* Unified Zcvid defaults: EC, quarter-pel MVs, 4x4/8x8 DCT8 transform RDO are
    * active from frame 0; a legacy peer announcing fewer ZCEC caps downgrades cleanly. */
   ctl.peer_reads_ec = (codec == CODEC_ZCVID);
@@ -721,6 +1120,25 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
   /* Parity only once losses show up (see sender_note_loss). */
   ctl.fec_cfg = tx->fec_shards;
   tx->fec_shards = 0U;
+  zc_math_link_ctrl_init(&ctl.math_ctrl, bitrate_bps, ctl.fec_cfg,
+                         periph->zcmath_link_ctrl, qpc_now_us());
+  ctl.math_wire_mark = tx->bytes_sent;
+  ctl.math_rc_enabled = (codec == CODEC_ZCVID) && periph->zcmath_rc;
+  if (codec == CODEC_ZCVID) {
+    gpu_pipeline_zcvid_set_hahn_weil_rc(gpu, periph->zcmath_rc);
+  }
+  ctl.clipboard_enabled = periph->clipboard_enabled;
+  ctl.beacon_enabled = periph->beacon_enabled;
+  if (zp_active) {
+    ctl.zp_have_base_key = (zpsync_derive_session_key((const uint8_t *)zp_opts->secret,
+                                                      strlen(zp_opts->secret),
+                                                      ctl.zp_base_key) == 0);
+  }
+  ctl.video_port = port;
+  ctl.width = width;
+  ctl.height = height;
+  ctl.fps = fps;
+  zc_video_tx_set_pace_wait_cb(tx, sender_pace_wait_cb, &ctl);
 
   zc_audio_engine_t *audio_cap = NULL;
   zc_audio_engine_t *mic_play = NULL;
@@ -745,19 +1163,49 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
       mic_play = zc_audio_playback_start(1U, periph->audio_out, mic_ring);
     }
   }
-  printf("Periphs  : display=%u | input=%s | gamepad=%s | audio_out=%s | mic_rx=%s\n",
-         (unsigned)periph->display_idx,
-         periph->input_enabled ? "ON" : "OFF",
-         periph->gamepad_enabled ? "ON" : "OFF",
-         periph->audio_enabled ? "ON" : "OFF",
-         periph->mic_enabled ? "ON" : "OFF");
-  fflush(stdout);
+  log_out("Periphs  : display=%u | input=%s | gamepad=%s | audio_out=%s | mic_rx=%s | clipboard=%s | beacon=%s\n",
+          (unsigned)periph->display_idx,
+          periph->input_enabled ? "ON" : "OFF",
+          periph->gamepad_enabled ? "ON" : "OFF",
+          periph->audio_enabled ? "ON" : "OFF",
+          periph->mic_enabled ? "ON" : "OFF",
+          periph->clipboard_enabled ? "ON" : "OFF",
+          (!zp_active && periph->beacon_enabled) ? "ON" : "OFF");
+  if (auto_listen) {
+    log_out("[SENDER] Standby — waiting for client on UDP :%u (beacon %s)\n",
+            (unsigned)port, periph->beacon_enabled ? "ON" : "OFF");
+  }
 
+  double enc_us_sum = 0.0;
+  uint64_t enc_us_cnt = 0;
+  uint32_t enc_fail_streak = 0;
+  bool was_attached = ctl.client_attached;
   for (uint32_t f = 0; stream_keep_running(); ++f) {
     if (max_frames > 0 && frames_sent >= max_frames) break;
 
     sender_poll_ctrl(&ctl);
-    sender_fec_tick(&ctl);
+    if (ctl.auto_listen && ctl.client_attached &&
+        qpc_now_us() - ctl.last_client_activity_us > 5000000ULL) {
+      ctl.client_attached = false;
+      zc_atomic_store_bool_rel(&ctl.client_attached_atomic, false);
+      log_out("[SENDER] Client idle timeout — returning to standby\n");
+    }
+    if (!ctl.client_attached) {
+      was_attached = false;
+#ifdef _WIN32
+      Sleep(5);
+#else
+      zc_sleep_us(5000ULL);
+#endif
+      continue;
+    }
+    if (!was_attached) {
+      was_attached = true;
+      next_tick_us = qpc_now_us();
+      last_report_us = next_tick_us;
+      frames_period = 0;
+      bytes_period = 0;
+    }
 
     const uint8_t *bs = NULL;
     size_t bs_len = 0;
@@ -766,30 +1214,76 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
     int erc = gpu_pipeline_capture_and_encode(gpu, f, &bs, &bs_len, &keyframe,
                                               &cap_us, &enc_us);
     if (erc == 0 && bs && bs_len > 0) {
+      enc_fail_streak = 0;
+      enc_us_sum += enc_us;
+      enc_us_cnt++;
       uint64_t now_us = qpc_now_us();
       bool tx_kf = keyframe || (ctl.resync_kf_frames > 0U);
       if (ctl.resync_kf_frames > 0U) ctl.resync_kf_frames--;
       /* Transport ids count the frames actually sent: the receiver takes a
        * hole in them for a lost frame and waits for it. */
-      zc_video_tx_send_frame(tx, (uintptr_t)tx_sock,
-                             zp_active ? NULL : (const struct sockaddr *)&dst_addr,
-                             zp_active ? 0 : (int)sizeof(dst_addr),
-                             (uint32_t)frames_sent, bs, bs_len,
-                             tx_kf, now_us, apply_impair);
+      int send_rc = zc_video_tx_send_frame(
+          tx, (uintptr_t)tx_sock,
+          zp_active ? NULL : (const struct sockaddr *)&ctl.dst_addr,
+          zp_active ? 0 : (int)sizeof(ctl.dst_addr),
+          (uint32_t)frames_sent, bs, bs_len,
+          tx_kf, now_us, apply_impair);
+      if (send_rc != 0 && frames_sent == 0U) {
+        log_err("[SENDER] zc_video_tx_send_frame failed (%d)\n", send_rc);
+      }
       /* Stamped once the last datagram is out: the delay the pacer reacts
        * to must be the network's, not the time this frame waited in the
        * pacer itself. Counting that made a large frame look like
        * congestion, the rate was cut, frames waited longer still, and the
        * pacer throttled itself down to its minimum. */
-      ctl.frame_send_us[frames_sent & 255U] = qpc_now_us();
+      uint64_t tx_end_us = qpc_now_us();
+      ctl.frame_send_us[frames_sent & 255U] = tx_end_us;
+      last_frame_tx_end_us = tx_end_us;
       last_frame_len = bs_len;
       frames_sent++;
       frames_period++;
       bytes_period += bs_len;
+      sender_fec_tick(&ctl, bs_len);
       if (codec == CODEC_ZCVID || codec == CODEC_PYROWAVE) {
         /* The encoder gets what is left of the link once headers, parity
          * and retransmissions are paid for. */
-        gpu_pipeline_set_bitrate(gpu, zc_rate_budget_update(&rate_budget, tx, bs_len));
+        uint32_t enc_bps = zc_rate_budget_update(&rate_budget, tx, bs_len);
+        if (ctl.math_ctrl.enabled && ctl.math_ctrl.cur_video_bps > 0U &&
+            ctl.math_ctrl.cur_video_bps < enc_bps) {
+          enc_bps = ctl.math_ctrl.cur_video_bps;
+        }
+        gpu_pipeline_set_bitrate(gpu, enc_bps);
+      }
+    } else {
+      enc_fail_streak++;
+      if (enc_fail_streak == 1U || enc_fail_streak == 60U) {
+        log_err("[SENDER] capture_and_encode failed (erc=%d, len=%zu, streak=%u)\n",
+                erc, bs_len, (unsigned)enc_fail_streak);
+      }
+      if (max_frames > 0 && enc_fail_streak >= 300U) {
+        log_err("[SENDER] aborting after %u consecutive encode failures\n",
+                (unsigned)enc_fail_streak);
+        break;
+      }
+      sender_fec_tick(&ctl, 0U);
+    }
+
+    if (ctl.clipboard_enabled) {
+      uint64_t cnow = qpc_now_us();
+      if (cnow - ctl.last_clip_poll_us >= 400000ULL) {
+        ctl.last_clip_poll_us = cnow;
+        char ctxt[ZC_CLIPBOARD_MAX_BYTES + 1U];
+        if (zc_clipboard_get_text(ctxt, sizeof(ctxt)) > 0 &&
+            strcmp(ctxt, ctl.last_clip) != 0) {
+          snprintf(ctl.last_clip, sizeof(ctl.last_clip), "%s", ctxt);
+          uint8_t cpkt[ZC_CLIPBOARD_HDR_SIZE + ZC_CLIPBOARD_MAX_BYTES];
+          int cp_len = zc_clipboard_pack(++ctl.clip_seq, ctxt, strlen(ctxt),
+                                         cpkt, sizeof(cpkt));
+          if (cp_len > 0) {
+            (void)zp_send_pkt(ctl.zp_guard, ctl.tx_sock, ctl.use_connected_sock,
+                              &ctl.dst_addr, cpkt, (size_t)cp_len);
+          }
+        }
       }
     }
 
@@ -798,27 +1292,52 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
       double dt_s = (double)(now_us - last_report_us) / 1e6;
       double cur_fps = (double)frames_period / dt_s;
       double cur_mbps = ((double)bytes_period * 8.0) / (dt_s * 1e6);
-      printf("[SENDER] %.1f fps | %.2f Mbps | total=%llu frames | pkts=%llu | errs=%llu | "
-             "nacks=%llu resent=%llu resyncs=%llu\n",
-             cur_fps, cur_mbps, (unsigned long long)frames_sent,
-             (unsigned long long)tx->packets_sent,
-             (unsigned long long)tx->send_errors,
-             (unsigned long long)ctl.nacks_received,
-             (unsigned long long)tx->frags_resent,
-             (unsigned long long)ctl.resyncs);
+      double avg_enc_us = enc_us_cnt ? (enc_us_sum / (double)enc_us_cnt) : 0.0;
+      log_out("[SENDER] %.1f fps | %.2f Mbps | total=%llu frames | pkts=%llu | errs=%llu | "
+              "nacks=%llu resent=%llu resyncs=%llu | enc_us=%.0f\n",
+              cur_fps, cur_mbps, (unsigned long long)frames_sent,
+              (unsigned long long)tx->packets_sent,
+              (unsigned long long)tx->send_errors,
+              (unsigned long long)ctl.nacks_received,
+              (unsigned long long)tx->frags_resent,
+              (unsigned long long)ctl.resyncs,
+              avg_enc_us);
+      enc_us_sum = 0.0;
+      enc_us_cnt = 0;
       if (codec == CODEC_ZCVID) {
         uint64_t hf = 0, hm = 0, hmt = 0, hst = 0;
         gpu_pipeline_zcvid_hint_stats(gpu, &hf, &hm, &hmt, &hst);
-        printf("[SENDER] capture hints: %llu frames, %llu move rects, %llu moved tiles, %llu unchanged tiles\n",
-               (unsigned long long)hf, (unsigned long long)hm, (unsigned long long)hmt,
-               (unsigned long long)hst);
+        log_out("[SENDER] capture hints: %llu frames, %llu move rects, %llu moved tiles, %llu unchanged tiles\n",
+                (unsigned long long)hf, (unsigned long long)hm, (unsigned long long)hmt,
+                (unsigned long long)hst);
       }
-      printf("[PERIPH] hid=%llu gp=%llu audio=%llu mic=%llu\n",
-             (unsigned long long)ctl.hid_events_rx,
-             (unsigned long long)ctl.gp_updates_rx,
-             (unsigned long long)ctl.audio_pkts_tx,
-             (unsigned long long)ctl.mic_pkts_rx);
-      fflush(stdout);
+      {
+        uint32_t ar_live = 0U, ar_cap = 0U;
+        uint64_t ar_pause = 0ULL, ar_coal = 0ULL;
+        zc_video_tx_history_stats(tx, &ar_live, &ar_cap, &ar_pause, &ar_coal);
+        uint64_t hw_f = 0ULL, hw_it = 0ULL, hw_mv = 0ULL, hw_ts = 0ULL, hw_ug = 0ULL;
+        if (codec == CODEC_ZCVID) {
+          gpu_pipeline_zcvid_hahn_weil_stats(gpu, &hw_f, &hw_it, &hw_mv, &hw_ts, &hw_ug);
+        }
+        log_out("[ZCMATH] link_eq=%llu ug_cert=%llu ug_hold=%llu lyap_viol=%llu fec=%u/%u "
+                "arena=%u/%uKB max_pause=%lluB hw_rc=%s hw_ug=%llu pace_cb=%llu tlp=%llu\n",
+                (unsigned long long)ctl.math_ctrl.eq_solves,
+                (unsigned long long)ctl.math_ctrl.ug_cert_total,
+                (unsigned long long)ctl.math_ctrl.ug_cert_hits,
+                (unsigned long long)(ctl.math_ctrl.lyap_violations + hw_mv),
+                (unsigned)tx->fec_shards, (unsigned)ctl.math_ctrl.fec_max,
+                (unsigned)(ar_live / 1024U), (unsigned)(ar_cap / 1024U),
+                (unsigned long long)ar_pause,
+                ctl.math_rc_enabled ? "on" : "off",
+                (unsigned long long)hw_ug,
+                (unsigned long long)tx->pace_wait_calls,
+                (unsigned long long)tx->tail_probes_sent);
+      }
+      log_out("[PERIPH] hid=%llu gp=%llu audio=%llu mic=%llu\n",
+              (unsigned long long)ctl.hid_events_rx,
+              (unsigned long long)ctl.gp_updates_rx,
+              (unsigned long long)zc_atomic_load_u64(&ctl.audio_pkts_tx),
+              (unsigned long long)ctl.mic_pkts_rx);
       last_report_us = now_us;
       frames_period = 0;
       bytes_period = 0;
@@ -834,6 +1353,18 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
         if (now_us >= next_tick_us) break;
         sender_poll_ctrl(&ctl);
         uint64_t rem = next_tick_us - now_us;
+        if (frames_sent > 0ULL && last_frame_sent_probed != frames_sent &&
+            now_us >= last_frame_tx_end_us &&
+            now_us - last_frame_tx_end_us >= 1200ULL &&
+            rem >= 1500ULL &&
+            zc_math_link_ctrl_should_tail_probe(&ctl.math_ctrl, now_us)) {
+          (void)zc_video_tx_send_tail_probe(
+              tx, (uintptr_t)tx_sock,
+              zp_active ? NULL : (const struct sockaddr *)&ctl.dst_addr,
+              zp_active ? 0 : (int)sizeof(ctl.dst_addr),
+              (uint32_t)(frames_sent - 1ULL), now_us, apply_impair);
+          last_frame_sent_probed = frames_sent;
+        }
 #ifdef _WIN32
         if (pace_timer && rem > 600ULL) {
           uint64_t wait_us = (rem > 1000ULL) ? 500ULL : (rem - 350ULL);
@@ -860,7 +1391,7 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
       next_tick_us = now_us;
     }
   }
-  {
+  if (ctl.client_attached) {
     uint64_t t0 = qpc_now_us();
     uint64_t linger_end = t0 + 200000ULL;
     uint32_t probes = 0;
@@ -869,8 +1400,8 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
           qpc_now_us() >= t0 + 20000ULL * (probes + 1U)) {
         uint16_t last_frag = (uint16_t)((last_frame_len + ZC_FRAG_MTU - 1U) / ZC_FRAG_MTU - 1U);
         zc_video_tx_resend(tx, (uintptr_t)tx_sock,
-                           zp_active ? NULL : (const struct sockaddr *)&dst_addr,
-                           zp_active ? 0 : (int)sizeof(dst_addr),
+                           zp_active ? NULL : (const struct sockaddr *)&ctl.dst_addr,
+                           zp_active ? 0 : (int)sizeof(ctl.dst_addr),
                            (uint32_t)(frames_sent - 1U), &last_frag, 1U,
                            qpc_now_us(), apply_impair);
         probes++;
@@ -884,13 +1415,13 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
     }
   }
 
-  printf("Sender stopped: %llu frames sent, %llu packets, %llu send errors, "
-         "%llu dropped (simulated), %llu requests, %llu fragments resent, %llu resyncs.\n",
-         (unsigned long long)frames_sent, (unsigned long long)tx->packets_sent,
-         (unsigned long long)tx->send_errors,
-         (unsigned long long)tx->packets_dropped_sim,
-         (unsigned long long)ctl.nacks_received,
-         (unsigned long long)tx->frags_resent, (unsigned long long)ctl.resyncs);
+  log_out("Sender stopped: %llu frames sent, %llu packets, %llu send errors, "
+          "%llu dropped (simulated), %llu requests, %llu fragments resent, %llu resyncs.\n",
+          (unsigned long long)frames_sent, (unsigned long long)tx->packets_sent,
+          (unsigned long long)tx->send_errors,
+          (unsigned long long)tx->packets_dropped_sim,
+          (unsigned long long)ctl.nacks_received,
+          (unsigned long long)tx->frags_resent, (unsigned long long)ctl.resyncs);
 
 #ifdef _WIN32
   if (pace_timer) CloseHandle(pace_timer);
@@ -905,6 +1436,7 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
   bool had_rio = tx->rio_ready;
   zc_video_tx_destroy(tx);
   free(tx);
+  zp_guard_destroy(&zp_guard);
   if (zp_active) {
     zpsync_close(&zp_res);
   } else {
@@ -918,44 +1450,70 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
 typedef struct {
   zc_sock_t tx_sock;
   bool zp_active;
+  zp_crypto_guard_t *zp_guard;
+#ifdef _WIN32
+  volatile LONG ready_to_send;
+  volatile LONGLONG mic_tx;
+#else
   bool ready_to_send;
+  uint64_t mic_tx;
+#endif
   struct sockaddr_in sender_addr;
   uint64_t hid_tx;
-  uint64_t mic_tx;
 } receiver_periph_tx_t;
+
+typedef struct {
+  gpu_pipeline_t *gpu;
+  bool hud_enabled;
+  bool audio_muted;
+  bool need_resync;
+  int32_t pending_display;
+  zc_audio_ring_t *audio_ring;
+} receiver_hotkey_ctx_t;
+
+static void receiver_hotkey_cb(gpu_hotkey_action_t action, uint32_t arg, void *ud) {
+  receiver_hotkey_ctx_t *hk = (receiver_hotkey_ctx_t *)ud;
+  if (!hk) return;
+  if (action == ZC_HOTKEY_TOGGLE_HUD) {
+    hk->hud_enabled = (arg != 0U);
+    log_out("[RECEIVER] HUD overlay %s\n", hk->hud_enabled ? "ON" : "OFF");
+  } else if (action == ZC_HOTKEY_REQUEST_RESYNC) {
+    hk->need_resync = true;
+    log_out("[RECEIVER] Manual keyframe resync requested\n");
+  } else if (action == ZC_HOTKEY_TOGGLE_MUTE) {
+    hk->audio_muted = !hk->audio_muted;
+    if (hk->audio_muted && hk->audio_ring) {
+      zc_audio_ring_reset(hk->audio_ring);
+    }
+    log_out("[RECEIVER] Audio %s\n", hk->audio_muted ? "muted" : "unmuted");
+  } else if (action == ZC_HOTKEY_SWITCH_DISPLAY) {
+    hk->pending_display = (int32_t)arg;
+    log_out("[RECEIVER] Switching host display -> #%u\n", (unsigned)arg);
+  }
+}
 
 static void receiver_input_cb(const zc_input_event_t *ev, void *ud) {
   receiver_periph_tx_t *rxp = (receiver_periph_tx_t *)ud;
-  if (!rxp || !rxp->ready_to_send || rxp->tx_sock == ZC_INVALID_SOCK) return;
+  if (!rxp || !zc_atomic_load_bool_acq(&rxp->ready_to_send) || rxp->tx_sock == ZC_INVALID_SOCK) return;
   uint8_t pkt[ZC_INPUT_PKT_SIZE];
   if (zc_input_pack(ev, pkt) > 0) {
-    if (rxp->zp_active) {
-      send(rxp->tx_sock, (const char *)pkt, (int)sizeof(pkt), 0);
-    } else {
-      sendto(rxp->tx_sock, (const char *)pkt, (int)sizeof(pkt), 0,
-             (const struct sockaddr *)&rxp->sender_addr,
-             (int)sizeof(rxp->sender_addr));
-    }
+    (void)zp_send_pkt(rxp->zp_guard, rxp->tx_sock, rxp->zp_active,
+                      &rxp->sender_addr, pkt, sizeof(pkt));
     rxp->hid_tx++;
   }
 }
 
 static void receiver_mic_cb(const uint8_t *pkt, size_t pkt_len, void *ud) {
   receiver_periph_tx_t *rxp = (receiver_periph_tx_t *)ud;
-  if (!rxp || !rxp->ready_to_send || rxp->tx_sock == ZC_INVALID_SOCK) return;
-  if (rxp->zp_active) {
-    send(rxp->tx_sock, (const char *)pkt, (int)pkt_len, 0);
-  } else {
-    sendto(rxp->tx_sock, (const char *)pkt, (int)pkt_len, 0,
-           (const struct sockaddr *)&rxp->sender_addr,
-           (int)sizeof(rxp->sender_addr));
-  }
-  rxp->mic_tx++;
+  if (!rxp || !zc_atomic_load_bool_acq(&rxp->ready_to_send) || rxp->tx_sock == ZC_INVALID_SOCK) return;
+  (void)zp_send_pkt(rxp->zp_guard, rxp->tx_sock, rxp->zp_active,
+                    &rxp->sender_addr, pkt, pkt_len);
+  (void)zc_atomic_inc_u64(&rxp->mic_tx);
 }
 
-static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
-                        uint32_t height, uint32_t fps, uint32_t bitrate_bps,
-                        uint64_t max_frames,
+static int run_receiver(stream_codec_t codec, const char *host, uint16_t port,
+                        uint32_t width, uint32_t height, uint32_t fps,
+                        uint32_t bitrate_bps, uint64_t max_frames,
                         const zpsync_stream_opts_t *zp_opts,
                         const periph_opts_t *periph) {
   gpu_pipeline_info_t info;
@@ -966,14 +1524,24 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
   bool zp_active = (zp_opts && zp_opts->secret && zp_opts->secret[0] != '\0');
   zpsync_result_s zp_res;
   memset(&zp_res, 0, sizeof(zp_res));
+  zp_crypto_guard_t zp_guard;
+  zp_guard_init(&zp_guard, false, NULL);
+  uint8_t zp_base_key[ZPSYNC_KEY_BYTES] = {0};
+  if (zp_active) {
+    (void)zpsync_derive_session_key((const uint8_t *)zp_opts->secret,
+                                    strlen(zp_opts->secret), zp_base_key);
+  }
 
   zc_sock_t rx_sock = ZC_INVALID_SOCK;
   if (zp_active) {
     if (zp_connect_peer(zp_opts, &zp_res) != 0) {
+      zp_guard_destroy(&zp_guard);
       gpu_pipeline_destroy(gpu);
       return 1;
     }
     rx_sock = (zc_sock_t)zp_res.sock;
+    zp_guard.active = true;
+    zp_guard.ctx = &zp_res.crypto;
     int rcvbuf = 8 * 1024 * 1024;
     int sndbuf = 8 * 1024 * 1024;
     setsockopt(rx_sock, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));
@@ -982,6 +1550,7 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
     rx_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (rx_sock == ZC_INVALID_SOCK) {
       fprintf(stderr, "socket() failed: %d\n", zc_sock_err());
+      zp_guard_destroy(&zp_guard);
       gpu_pipeline_destroy(gpu);
       return 1;
     }
@@ -1000,6 +1569,7 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
       fprintf(stderr, "bind(0.0.0.0:%u) failed: %d\n", (unsigned)port,
               zc_sock_err());
       zc_closesocket(rx_sock);
+      zp_guard_destroy(&zp_guard);
       gpu_pipeline_destroy(gpu);
       return 1;
     }
@@ -1016,6 +1586,7 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
   if (!rx || zc_video_rx_init(rx, 20 * 1024 * 1024) != 0) {
     fprintf(stderr, "zc_video_rx_init failed\n");
     free(rx);
+    zp_guard_destroy(&zp_guard);
     if (zp_active) zpsync_close(&zp_res);
     else zc_closesocket(rx_sock);
     gpu_pipeline_destroy(gpu);
@@ -1038,18 +1609,39 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
   if (rx_nack_int_us < 3000ULL) rx_nack_int_us = 3000ULL;
   zc_video_rx_set_ordered(rx, rx_hold_us, rx_nack_delay_us, rx_nack_int_us);
 
+  bool active_attach = (!zp_active && host && host[0] != '\0' &&
+                        strcmp(host, "auto") != 0 && strcmp(host, "listen") != 0);
+  struct sockaddr_in sender_addr;
+  memset(&sender_addr, 0, sizeof(sender_addr));
+  bool have_sender_addr = zp_active;
+  if (active_attach && port < 65535U) {
+    struct sockaddr_in dst_ctrl;
+    memset(&dst_ctrl, 0, sizeof(dst_ctrl));
+    dst_ctrl.sin_family = AF_INET;
+    dst_ctrl.sin_port = htons((uint16_t)(port + 1U));
+    if (inet_pton(AF_INET, host, &dst_ctrl.sin_addr) == 1) {
+      sender_addr = dst_ctrl;
+      have_sender_addr = true;
+    } else {
+      active_attach = false;
+    }
+  }
+
   log_out("=== zcrudp_stream RECEIVER ===\n");
   if (zp_active) {
-    log_out("Listening: ZPSync (%s, %u <- %u)\n",
+    log_out("Listening: ZPSync (%s, %u <- %u) | E2E=%s\n",
             zpsync_path_name(zp_res.active_path), (unsigned)zp_res.local_port,
-            (unsigned)zp_res.peer_port);
+            (unsigned)zp_res.peer_port, zpsync_suite_name(zp_res.active_suite));
+  } else if (active_attach) {
+    log_out("Listening: 0.0.0.0:%u -> attaching host %s:%u\n",
+            (unsigned)port, host, (unsigned)(port + 1U));
   } else {
     log_out("Listening: 0.0.0.0:%u\n", (unsigned)port);
   }
   log_out("Adapter  : %s\n", info.adapter_name);
   log_out("Decoder  : %s (%ux%u)\n", info.decoder_name, width, height);
 
-  uint8_t pkt[2048];
+  uint8_t pkt[4352];
   uint64_t frames_decoded = 0;
   uint64_t frames_period = 0;
   uint64_t bytes_period = 0;
@@ -1064,23 +1656,21 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
   uint64_t last_sync_req_us = 0;
   uint64_t last_caps_us = 0;
   uint64_t last_gp_hb_us = 0;
+  uint64_t last_ping_us = 0;
+  uint64_t last_attach_us = 0;
   uint64_t prev_drops = 0;
+  double live_rtt_ms = zp_active ? (double)zp_res.rtt_ms : 0.0;
   bool need_sync = false;
   uint32_t last_rx_fid = 0; /* id of the last frame handed to the decoder */
-  struct sockaddr_in sender_addr;
-  memset(&sender_addr, 0, sizeof(sender_addr));
-  bool have_sender_addr = zp_active;
 
   receiver_periph_tx_t rxp;
   memset(&rxp, 0, sizeof(rxp));
   rxp.zp_active = zp_active;
+  rxp.zp_guard = &zp_guard;
   rxp.tx_sock = zp_active ? rx_sock : socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  rxp.ready_to_send = zp_active;
+  rxp.sender_addr = sender_addr;
+  zc_atomic_store_bool_rel(&rxp.ready_to_send, have_sender_addr);
 
-  if (periph->input_enabled) {
-    gpu_pipeline_set_input_callback(gpu, receiver_input_cb, &rxp);
-    gpu_pipeline_set_mouse_relative(gpu, periph->mouse_relative);
-  }
   zc_gamepad_poller_t *gp_poller =
       periph->gamepad_enabled ? zc_gamepad_poller_create() : NULL;
   zc_audio_ring_t *audio_ring = NULL;
@@ -1097,18 +1687,70 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
     mic_cap = zc_audio_capture_start(false, 1U, periph->audio_in,
                                      ZC_AUDIO_MIC_MAGIC, receiver_mic_cb, &rxp);
   }
+
+  receiver_hotkey_ctx_t hk;
+  memset(&hk, 0, sizeof(hk));
+  hk.gpu = gpu;
+  hk.hud_enabled = periph->hud_enabled;
+  hk.pending_display = -1;
+  hk.audio_ring = audio_ring;
+  gpu_pipeline_set_hud_visible(gpu, periph->hud_enabled);
+  gpu_pipeline_set_hotkey_callback(gpu, receiver_hotkey_cb, &hk);
+
+  gpu_hud_stats_t hud_s;
+  memset(&hud_s, 0, sizeof(hud_s));
+  hud_s.width = width;
+  hud_s.height = height;
+  hud_s.e2e_encrypted = zp_active;
+  snprintf(hud_s.codec_name, sizeof(hud_s.codec_name), "%s",
+           codec == CODEC_NVENC ? "NVENC" : (codec == CODEC_PYROWAVE ? "PYRO" : "ZCVID"));
+  gpu_pipeline_set_hud_stats(gpu, &hud_s);
+
+  if (periph->input_enabled) {
+    gpu_pipeline_set_input_callback(gpu, receiver_input_cb, &rxp);
+    gpu_pipeline_set_mouse_relative(gpu, periph->mouse_relative);
+  }
+  if (periph->fullscreen) {
+    gpu_pipeline_set_fullscreen(gpu, true);
+  }
   uint64_t gp_tx_cnt = 0;
   uint64_t audio_rx_cnt = 0;
-  log_out("Periphs  : input=%s (%s) | gamepad=%s | audio=%s | mic=%s\n",
+  double dec_us_sum = 0.0;
+  uint64_t dec_us_cnt = 0;
+  char rx_last_clip[ZC_CLIPBOARD_MAX_BYTES + 1U];
+  rx_last_clip[0] = '\0';
+  uint32_t rx_clip_seq = 0;
+  uint64_t last_rx_clip_poll_us = 0;
+  log_out("Periphs  : input=%s (%s) | gamepad=%s | audio=%s | mic=%s | clipboard=%s | fullscreen=%s\n",
           periph->input_enabled ? "ON" : "OFF",
           periph->mouse_relative ? "rel" : "abs",
           periph->gamepad_enabled ? "ON" : "OFF",
           periph->audio_enabled ? "ON" : "OFF",
-          periph->mic_enabled ? "ON" : "OFF");
+          periph->mic_enabled ? "ON" : "OFF",
+          periph->clipboard_enabled ? "ON" : "OFF",
+          periph->fullscreen ? "ON" : "OFF");
 
   while (stream_keep_running()) {
     if (!gpu_pipeline_pump_events(gpu)) break;
     if (max_frames > 0 && frames_decoded >= max_frames) break;
+
+    if (hk.need_resync) {
+      need_sync = true;
+      last_sync_req_us = 0ULL;
+      hk.need_resync = false;
+    }
+
+    if (active_attach && (!seen_first_pkt || qpc_now_us() - last_attach_us >= 1500000ULL)) {
+      uint64_t now_hi = qpc_now_us();
+      if (!seen_first_pkt ? (now_hi - last_attach_us >= 200000ULL) : (now_hi - last_attach_us >= 1500000ULL)) {
+        uint8_t hi_pkt[8];
+        memcpy(hi_pkt, "ZCHI", 4);
+        memcpy(hi_pkt + 4, &port, 2);
+        memset(hi_pkt + 6, 0, 2);
+        (void)zp_send_pkt(&zp_guard, rx_sock, false, &sender_addr, hi_pkt, sizeof(hi_pkt));
+        last_attach_us = now_hi;
+      }
+    }
 
 #ifdef _WIN32
     WSAPOLLFD pfd = {0};
@@ -1128,31 +1770,72 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
     if (readable) {
       for (;;) {
         struct sockaddr_in src_addr;
+        memset(&src_addr, 0, sizeof(src_addr));
         zc_socklen_t src_len = (zc_socklen_t)sizeof(src_addr);
-        int rlen = zp_active
-                       ? recv(rx_sock, (char *)pkt, sizeof(pkt), 0)
-                       : recvfrom(rx_sock, (char *)pkt, sizeof(pkt), 0,
-                                  (struct sockaddr *)&src_addr, &src_len);
-        if (rlen <= 0) break;
+        int rlen = zp_recv_pkt(&zp_guard, rx_sock, zp_active, zp_base_key, zp_active,
+                               &src_addr, &src_len, pkt, sizeof(pkt));
+        if (rlen < 0) break;
+        if (rlen == 0) continue;
         if (!zp_active && !have_sender_addr && src_len == (zc_socklen_t)sizeof(src_addr)) {
-          sender_addr = src_addr;
-          sender_addr.sin_port = htons((uint16_t)(port + 1U));
-          rxp.sender_addr = sender_addr;
-          rxp.ready_to_send = true;
-          have_sender_addr = true;
+          uint16_t vmagic = 0;
+          if (rlen >= (int)sizeof(zc_video_hdr_t)) memcpy(&vmagic, pkt, sizeof(vmagic));
+          bool valid_proto = (vmagic == ZC_VIDEO_MAGIC) ||
+                             (rlen >= (int)ZC_AUDIO_HDR_SIZE && memcmp(pkt, ZC_AUDIO_OUT_MAGIC, 4) == 0) ||
+                             (rlen >= (int)ZC_CLIPBOARD_HDR_SIZE && memcmp(pkt, ZC_CLIPBOARD_MAGIC, 4) == 0);
+          if (valid_proto) {
+            sender_addr = src_addr;
+            sender_addr.sin_port = htons((uint16_t)(port + 1U));
+            rxp.sender_addr = sender_addr;
+            zc_atomic_store_bool_rel(&rxp.ready_to_send, true);
+            have_sender_addr = true;
+          }
+        }
+        if (rlen == 4 && memcmp(pkt, "ZCHB", 4) == 0) {
+          continue;
+        }
+        if (rlen >= 12 && memcmp(pkt, "ZCPN", 4) == 0) {
+          uint64_t ts_sent = 0ULL;
+          memcpy(&ts_sent, pkt + 4, 8);
+          uint64_t now_pn = qpc_now_us();
+          if (now_pn >= ts_sent) {
+            double s_rtt = (double)(now_pn - ts_sent) / 1000.0;
+            if (s_rtt < 5000.0) {
+              live_rtt_ms = (live_rtt_ms <= 0.0) ? s_rtt : (live_rtt_ms * 0.7 + s_rtt * 0.3);
+            }
+          }
+          continue;
         }
         pkts_period++;
         if (!seen_first_pkt) {
           seen_first_pkt = true;
           log_out("[RECEIVER] first UDP packet received (%d bytes)\n", rlen);
         }
+        if (rlen >= (int)ZC_CLIPBOARD_HDR_SIZE && memcmp(pkt, ZC_CLIPBOARD_MAGIC, 4) == 0) {
+          if (periph->clipboard_enabled) {
+            uint32_t cseq = 0;
+            char ctxt[ZC_CLIPBOARD_MAX_BYTES + 1U];
+            if (zc_clipboard_unpack(pkt, (size_t)rlen, &cseq, ctxt, sizeof(ctxt)) >= 0 &&
+                ctxt[0] != '\0' && strcmp(ctxt, rx_last_clip) != 0) {
+              snprintf(rx_last_clip, sizeof(rx_last_clip), "%s", ctxt);
+              (void)zc_clipboard_set_text(ctxt);
+            }
+          }
+          continue;
+        }
         if (rlen >= (int)ZC_AUDIO_HDR_SIZE && memcmp(pkt, ZC_AUDIO_OUT_MAGIC, 4) == 0) {
-          if (audio_ring) {
+          if (audio_ring && !hk.audio_muted) {
             int16_t pcm[ZC_AUDIO_FRAME_SAMPLES * 2U];
             zc_audio_hdr_t ah;
             int ns = zc_audio_decode_packet(pkt, (size_t)rlen, &ah, pcm,
                                             ZC_AUDIO_FRAME_SAMPLES * 2U);
             if (ns > 0) {
+              /* Low-latency cap: trim excess queued audio above ~40ms back to ~15ms. */
+              if (zc_audio_ring_available(audio_ring) > 3840U) {
+                int16_t trash[512];
+                while (zc_audio_ring_available(audio_ring) > 1440U) {
+                  if (zc_audio_ring_pop(audio_ring, trash, 512U) == 0U) break;
+                }
+              }
               zc_audio_ring_push(audio_ring, pcm, (size_t)ns * ah.channels);
               audio_rx_cnt++;
             }
@@ -1196,6 +1879,8 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
       int dec_rc = gpu_pipeline_decode_and_present(gpu, rx->frame_buf, rx_len,
                                                    &dec_us, &prs_us);
       if (dec_rc == 0) {
+        dec_us_sum += dec_us;
+        dec_us_cnt++;
         if (!seen_first_dec) {
           seen_first_dec = true;
           log_out("[RECEIVER] first frame decoded & presented (dec=%.0fus present=%.0fus)\n",
@@ -1216,27 +1901,46 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
 
     if (have_sender_addr && (zp_active || port < 65535U)) {
       uint64_t now_ctl = qpc_now_us();
+      if (last_ping_us == 0ULL || now_ctl - last_ping_us >= 500000ULL) {
+        uint8_t pg[12];
+        memcpy(pg, "ZCPG", 4);
+        memcpy(pg + 4, &now_ctl, 8);
+        (void)zp_send_pkt(&zp_guard, rx_sock, zp_active, &sender_addr, pg, sizeof(pg));
+        last_ping_us = now_ctl;
+      }
+      if (hk.pending_display >= 0) {
+        uint8_t mon_pkt[8];
+        uint32_t d_idx = (uint32_t)hk.pending_display;
+        memcpy(mon_pkt, "ZCMO", 4);
+        memcpy(mon_pkt + 4, &d_idx, 4);
+        (void)zp_send_pkt(&zp_guard, rx_sock, zp_active, &sender_addr, mon_pkt, sizeof(mon_pkt));
+        hk.pending_display = -1;
+      }
+      if (periph->clipboard_enabled && (now_ctl - last_rx_clip_poll_us >= 400000ULL)) {
+        last_rx_clip_poll_us = now_ctl;
+        char ctxt[ZC_CLIPBOARD_MAX_BYTES + 1U];
+        if (zc_clipboard_get_text(ctxt, sizeof(ctxt)) > 0 &&
+            strcmp(ctxt, rx_last_clip) != 0) {
+          snprintf(rx_last_clip, sizeof(rx_last_clip), "%s", ctxt);
+          uint8_t cpkt[ZC_CLIPBOARD_HDR_SIZE + ZC_CLIPBOARD_MAX_BYTES];
+          int cp_len = zc_clipboard_pack(++rx_clip_seq, ctxt, strlen(ctxt),
+                                         cpkt, sizeof(cpkt));
+          if (cp_len > 0) {
+            (void)zp_send_pkt(&zp_guard, rx_sock, zp_active, &sender_addr, cpkt, (size_t)cp_len);
+          }
+        }
+      }
       if (ack_bytes_pending > 0U) {
         uint8_t ack_pkt[12];
         memcpy(ack_pkt, "ZCAC", 4);
         memcpy(ack_pkt + 4, &last_ack_fid, 4);
         memcpy(ack_pkt + 8, &ack_bytes_pending, 4);
-        if (zp_active) {
-          send(rx_sock, (const char *)ack_pkt, 12, 0);
-        } else {
-          sendto(rx_sock, (const char *)ack_pkt, 12, 0,
-                 (const struct sockaddr *)&sender_addr, (int)sizeof(sender_addr));
-        }
+        (void)zp_send_pkt(&zp_guard, rx_sock, zp_active, &sender_addr, ack_pkt, 12U);
       }
       uint8_t nack[ZC_NACK_HDR_SZ + 2U * ZC_NACK_MAX_FRAGS];
       size_t nack_len;
       while ((nack_len = zc_video_rx_build_nack(rx, nack, sizeof(nack))) > 0) {
-        if (zp_active) {
-          send(rx_sock, (const char *)nack, (int)nack_len, 0);
-        } else {
-          sendto(rx_sock, (const char *)nack, (int)nack_len, 0,
-                 (const struct sockaddr *)&sender_addr, (int)sizeof(sender_addr));
-        }
+        (void)zp_send_pkt(&zp_guard, rx_sock, zp_active, &sender_addr, nack, nack_len);
       }
       if (gp_poller && (zp_active || port < 65535U)) {
         zc_gamepad_state_t gps[ZC_MAX_GAMEPADS];
@@ -1248,20 +1952,15 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
           if (chg[gi] || (hb && gps[gi].connected)) {
             uint8_t gpkt[ZC_GAMEPAD_PKT_SIZE];
             if (zc_gamepad_pack(&gps[gi], gpkt) > 0) {
-              if (zp_active) {
-                send(rx_sock, (const char *)gpkt, (int)sizeof(gpkt), 0);
-              } else {
-                sendto(rx_sock, (const char *)gpkt, (int)sizeof(gpkt), 0,
-                       (const struct sockaddr *)&sender_addr, (int)sizeof(sender_addr));
-              }
+              (void)zp_send_pkt(&zp_guard, rx_sock, zp_active, &sender_addr, gpkt, sizeof(gpkt));
               gp_tx_cnt++;
             }
           }
         }
       }
       if (codec == CODEC_ZCVID) {
-        /* Capability notice, repeated since it travels unprotected: range
-         * coding is understood, and this many record words per frame can be
+        /* Capability notice, repeated since it travels unprotected on Direct UDP:
+         * range coding is understood, and this many record words per frame can be
          * decoded in time on this machine. */
         if (last_caps_us == 0 || now_ctl - last_caps_us >= 1000000ULL) {
           uint8_t caps[12];
@@ -1270,12 +1969,7 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
           memcpy(caps, "ZCEC", 4);
           memcpy(caps + 4, &budget, 4);
           memcpy(caps + 8, &features, 4);
-          if (zp_active) {
-            send(rx_sock, (const char *)caps, 12, 0);
-          } else {
-            sendto(rx_sock, (const char *)caps, 12, 0, (const struct sockaddr *)&sender_addr,
-                   (int)sizeof(sender_addr));
-          }
+          (void)zp_send_pkt(&zp_guard, rx_sock, zp_active, &sender_addr, caps, 12U);
           last_caps_us = now_ctl;
         }
         /* A frame given up on leaves the decoder with a stale reference.
@@ -1286,12 +1980,8 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
         }
         if (need_sync && (last_sync_req_us == 0 || now_ctl - last_sync_req_us >= 150000ULL)) {
           for (int rep_i = 0; rep_i < 2; ++rep_i) {
-            if (zp_active) {
-              send(rx_sock, "ZCSY", 4, 0);
-            } else {
-              sendto(rx_sock, "ZCSY", 4, 0, (const struct sockaddr *)&sender_addr,
-                     (int)sizeof(sender_addr));
-            }
+            (void)zp_send_pkt(&zp_guard, rx_sock, zp_active, &sender_addr,
+                              (const uint8_t *)"ZCSY", 4U);
           }
           last_sync_req_us = now_ctl;
         }
@@ -1303,19 +1993,34 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
       double dt_s = (double)(now_us - last_report_us) / 1e6;
       double cur_fps = (double)frames_period / dt_s;
       double cur_mbps = ((double)bytes_period * 8.0) / (dt_s * 1e6);
-      log_out("[RECEIVER] %.1f fps | %.2f Mbps | decoded=%llu | fec_rec=%llu | dropped=%llu | requests=%llu | pkts=%llu | rx_err=%llu | dec_fail=%llu\n",
+      double avg_dec_us = dec_us_cnt ? (dec_us_sum / (double)dec_us_cnt) : 0.0;
+      hud_s.fps = cur_fps;
+      hud_s.mbps = cur_mbps;
+      hud_s.rtt_ms = live_rtt_ms;
+      hud_s.dec_us = avg_dec_us;
+      hud_s.fec_recovered = rx->frames_fec_recovered;
+      hud_s.frames_dropped = rx->frames_dropped;
+      hud_s.mouse_locked = gpu_pipeline_get_mouse_relative(gpu);
+      hud_s.audio_muted = hk.audio_muted;
+      gpu_pipeline_set_hud_stats(gpu, &hud_s);
+      log_out("[RECEIVER] %.1f fps | %.2f Mbps | decoded=%llu | fec_rec=%llu | dropped=%llu | requests=%llu | pkts=%llu | rx_err=%llu | dec_fail=%llu | dec_us=%.0f | rtt_ms=%.1f | early_nk=%llu\n",
               cur_fps, cur_mbps, (unsigned long long)frames_decoded,
               (unsigned long long)rx->frames_fec_recovered,
               (unsigned long long)rx->frames_dropped,
               (unsigned long long)rx->nacks_built,
               (unsigned long long)pkts_period,
               (unsigned long long)rx_err_period,
-              (unsigned long long)dec_fail_period);
+              (unsigned long long)dec_fail_period,
+              avg_dec_us,
+              live_rtt_ms,
+              (unsigned long long)rx->early_nacks_built);
+      dec_us_sum = 0.0;
+      dec_us_cnt = 0;
       log_out("[PERIPH] hid=%llu gp=%llu audio=%llu mic=%llu\n",
               (unsigned long long)rxp.hid_tx,
               (unsigned long long)gp_tx_cnt,
               (unsigned long long)audio_rx_cnt,
-              (unsigned long long)rxp.mic_tx);
+              (unsigned long long)zc_atomic_load_u64(&rxp.mic_tx));
       last_report_us = now_us;
       frames_period = 0;
       bytes_period = 0;
@@ -1331,6 +2036,14 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
           (unsigned long long)rx->frames_fec_recovered,
           (unsigned long long)rx->frames_dropped);
 
+  if (have_sender_addr) {
+    for (int i = 0; i < 3; ++i) {
+      (void)zp_send_pkt(&zp_guard, rx_sock, zp_active, &sender_addr,
+                        (const uint8_t *)"ZCBY", 4U);
+    }
+  }
+
+  gpu_pipeline_set_hotkey_callback(gpu, NULL, NULL);
   gpu_pipeline_set_input_callback(gpu, NULL, NULL);
   if (mic_cap) zc_audio_engine_stop(mic_cap);
   if (audio_play) zc_audio_engine_stop(audio_play);
@@ -1340,6 +2053,7 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
 
   zc_video_rx_destroy(rx);
   free(rx);
+  zp_guard_destroy(&zp_guard);
   if (zp_active) {
     zpsync_close(&zp_res);
   } else {
@@ -1352,7 +2066,7 @@ static int run_receiver(stream_codec_t codec, uint16_t port, uint32_t width,
 int main(int argc, char **argv) {
   stream_role_t role = ROLE_NONE;
   stream_codec_t codec = CODEC_ZCVID;
-  const char *host = "127.0.0.1";
+  const char *host = NULL;
   uint16_t port = 9900;
   uint32_t width = 1920;
   uint32_t height = 1080;
@@ -1371,6 +2085,12 @@ int main(int argc, char **argv) {
   periph.gamepad_enabled = true;
   periph.audio_enabled = true;
   periph.mic_enabled = false;
+  periph.clipboard_enabled = true;
+  periph.fullscreen = false;
+  periph.beacon_enabled = true;
+  periph.hud_enabled = true;
+  periph.zcmath_link_ctrl = true;
+  periph.zcmath_rc = false;
   periph.audio_out = "default";
   periph.audio_in = "default";
   bool list_devices = false;
@@ -1403,6 +2123,28 @@ int main(int argc, char **argv) {
       periph.mic_enabled = true;
     } else if (strcmp(argv[i], "--no-mic") == 0) {
       periph.mic_enabled = false;
+    } else if (strcmp(argv[i], "--clipboard") == 0) {
+      periph.clipboard_enabled = true;
+    } else if (strcmp(argv[i], "--no-clipboard") == 0) {
+      periph.clipboard_enabled = false;
+    } else if (strcmp(argv[i], "--fullscreen") == 0) {
+      periph.fullscreen = true;
+    } else if (strcmp(argv[i], "--no-fullscreen") == 0) {
+      periph.fullscreen = false;
+    } else if (strcmp(argv[i], "--hud") == 0) {
+      periph.hud_enabled = true;
+    } else if (strcmp(argv[i], "--no-hud") == 0) {
+      periph.hud_enabled = false;
+    } else if (strcmp(argv[i], "--no-beacon") == 0) {
+      periph.beacon_enabled = false;
+    } else if (strcmp(argv[i], "--zcmath") == 0) {
+      periph.zcmath_link_ctrl = true;
+    } else if (strcmp(argv[i], "--no-zcmath") == 0) {
+      periph.zcmath_link_ctrl = false;
+    } else if (strcmp(argv[i], "--zcmath-rc") == 0 || strcmp(argv[i], "--hahn-weil") == 0) {
+      periph.zcmath_rc = true;
+    } else if (strcmp(argv[i], "--no-zcmath-rc") == 0) {
+      periph.zcmath_rc = false;
     } else if (strcmp(argv[i], "--audio-out") == 0 && i + 1 < argc) {
       periph.audio_out = argv[++i];
     } else if (strcmp(argv[i], "--audio-in") == 0 && i + 1 < argc) {
@@ -1525,11 +2267,11 @@ int main(int argc, char **argv) {
 
   int rc = 0;
   if (role == ROLE_SENDER) {
-    rc = run_sender(codec, host, port, width, height, fps,
+    rc = run_sender(codec, host ? host : "127.0.0.1", port, width, height, fps,
                     bitrate_mbps * 1000000U, fec_shards, max_frames, use_rio, &sim,
                     &zp_opts, &periph);
   } else {
-    rc = run_receiver(codec, port, width, height, fps, bitrate_mbps * 1000000U,
+    rc = run_receiver(codec, host, port, width, height, fps, bitrate_mbps * 1000000U,
                       max_frames, &zp_opts, &periph);
   }
 

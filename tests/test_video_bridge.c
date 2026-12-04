@@ -33,6 +33,7 @@ typedef socklen_t zc_socklen_t;
 #endif
 
 #include "zcrudp_video_bridge.h"
+#include "rudp_crypto.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -223,6 +224,10 @@ static void test_header_validation(zc_video_rx_t *rx) {
   bad.flags = ZC_VIDEO_FLAG_PARITY;
   bad.frag_idx = 2 + ZC_MAX_PARITY_SHARDS; /* parity shard out of range */
   CHECK(FEED(bad, PKT_CAP) == -1);
+  bad = hdr;
+  bad.frame_id = 1001;
+  bad.total_frags = 128; /* exceeds rx->frame_cap (64 * ZC_FRAG_MTU) */
+  CHECK(FEED(bad, PKT_CAP) == -2);
 
   hdr.frag_idx = 1;
   hdr.payload_len = 100;
@@ -274,6 +279,336 @@ static void test_slice_does_not_clobber_frame(zc_video_tx_t *tx, zc_video_rx_t *
   printf("[TEST] Slice during frame reassembly... PASSED\n");
 }
 
+static int test_seal_hook(void *user_ctx, const uint8_t *pt, size_t pt_len,
+                          uint8_t *out_wire, size_t out_cap) {
+  return rudp_crypto_seal((rudp_crypto_ctx_s *)user_ctx, NULL, 0, pt, pt_len,
+                          out_wire, out_cap);
+}
+
+static void test_e2e_tx_seal_encryption(zc_video_tx_t *tx, zc_video_rx_t *rx) {
+  uint8_t shared_key[RUDP_CRYPTO_KEY_BYTES];
+  fill_pattern(shared_key, sizeof(shared_key), 0x4242U);
+  rudp_crypto_ctx_s c_tx, c_rx;
+  CHECK(rudp_crypto_init(&c_tx, shared_key, 0xCAFE1234ULL, 1U) == RUDP_OK);
+  CHECK(rudp_crypto_init(&c_rx, shared_key, 0xCAFE1234ULL, 0U) == RUDP_OK);
+
+  static uint8_t frame[3 * ZC_FRAG_MTU + 333U];
+  fill_pattern(frame, sizeof(frame), 0x777U);
+
+  zc_video_tx_set_tx_seal(tx, test_seal_hook, &c_tx);
+  tx->fec_shards = 1U;
+  CHECK(zc_video_tx_send_frame(tx, (uintptr_t)g_tx_sock, &g_addr, g_addr_len,
+                               6000U, frame, sizeof(frame), true, now_us(),
+                               false) == 0);
+  zc_video_tx_set_tx_seal(tx, NULL, NULL);
+
+  int expected = 5; /* 4 data frags + 1 parity */
+  int got = 0;
+  bool delivered = false;
+  uint64_t deadline = now_us() + 2000000ULL;
+  while (got < expected && now_us() < deadline) {
+    uint8_t wire[PKT_CAP + 64U];
+    uint8_t plain[PKT_CAP];
+    int n = (int)recv(g_rx_sock, (char *)wire, (int)sizeof(wire), 0);
+    if (n > 0) {
+      int plen = rudp_crypto_open(&c_rx, NULL, 0, wire, (size_t)n, plain, sizeof(plain));
+      CHECK(plen > 0);
+      got++;
+      if (got == 1) continue; /* Drop first encrypted frag to exercise FEC recovery after decrypt */
+      size_t out_len = 0;
+      uint32_t out_id = 0;
+      bool out_kf = false, out_fec = false;
+      if (zc_video_rx_feed(rx, plain, (size_t)plen, &out_len, &out_id,
+                           &out_kf, &out_fec) == 1) {
+        CHECK(out_id == 6000U && out_len == sizeof(frame));
+        CHECK(out_kf && out_fec);
+        CHECK(memcmp(rx->frame_buf, frame, sizeof(frame)) == 0);
+        delivered = true;
+      }
+    } else {
+      zc_yield();
+    }
+  }
+  CHECK(got == expected && delivered);
+  rudp_crypto_wipe(&c_tx);
+  rudp_crypto_wipe(&c_rx);
+  printf("[TEST] E2E TX ChaCha20-Poly1305 seal + FEC recovery... PASSED\n");
+}
+
+typedef struct {
+  uint64_t calls;
+  uint32_t last_wait_us;
+  uint64_t total_wait_us;
+} test_pace_ctx_t;
+
+static void test_pace_wait_cb(void *user_ctx, uint32_t wait_us) {
+  test_pace_ctx_t *p = (test_pace_ctx_t *)user_ctx;
+  p->calls++;
+  p->last_wait_us = wait_us;
+  p->total_wait_us += wait_us;
+  /* Consume a small slice (~300 us) to exercise elapsed-time deduction. */
+  uint64_t t0 = now_us();
+  while (now_us() - t0 < 300ULL) {
+    zc_yield();
+  }
+}
+
+static void test_pace_wait_callback(void) {
+  zc_video_tx_t *ptx = (zc_video_tx_t *)calloc(1, sizeof(*ptx));
+  CHECK(ptx != NULL);
+  /* 2 Mbps = 250 KB/s: a 6-fragment (~7.2 KB) frame exceeds initial 2 ms burst
+   * (~500 B) and triggers pacer wait windows. */
+  CHECK(zc_video_tx_init(ptx, 32, 2000000U, 1000000U, 4000000U, 0, NULL,
+                         now_us()) == 0);
+  test_pace_ctx_t pctx = {0, 0, 0};
+  zc_video_tx_set_pace_wait_cb(ptx, test_pace_wait_cb, &pctx);
+
+  static uint8_t frame[5 * ZC_FRAG_MTU + 400U];
+  fill_pattern(frame, sizeof(frame), 0x112233U);
+  CHECK(zc_video_tx_send_frame(ptx, (uintptr_t)g_tx_sock, &g_addr, g_addr_len,
+                               7000U, frame, sizeof(frame), true, now_us(),
+                               false) == 0);
+  collect(6);
+
+  CHECK(pctx.calls > 0U);
+  CHECK(pctx.last_wait_us > 0U);
+  CHECK(pctx.total_wait_us > 0U);
+  CHECK(ptx->pace_wait_calls == pctx.calls);
+  CHECK(ptx->send_errors == 0U);
+
+  /* Unregistering the callback must stop further invocations. */
+  uint64_t calls_before = ptx->pace_wait_calls;
+  zc_video_tx_set_pace_wait_cb(ptx, NULL, NULL);
+  CHECK(zc_video_tx_send_frame(ptx, (uintptr_t)g_tx_sock, &g_addr, g_addr_len,
+                               7001U, frame, 2U * ZC_FRAG_MTU, false, now_us(),
+                               false) == 0);
+  collect(2);
+  CHECK(ptx->pace_wait_calls == calls_before);
+
+  zc_video_tx_destroy(ptx);
+  free(ptx);
+  printf("[TEST] Productive pacer wait callback... PASSED\n");
+}
+
+static void test_tail_loss_probe(void) {
+  zc_video_tx_t *ttx = (zc_video_tx_t *)calloc(1, sizeof(*ttx));
+  zc_video_rx_t *trx = (zc_video_rx_t *)calloc(1, sizeof(*trx));
+  CHECK(ttx && trx);
+  CHECK(zc_video_tx_init(ttx, 64, 100000000U, 1000000U, 400000000U, 0, NULL,
+                         now_us()) == 0);
+  CHECK(zc_video_tx_enable_history(ttx, 16U) == 0);
+  CHECK(zc_video_rx_init(trx, 64U * ZC_FRAG_MTU) == 0);
+
+  /* Unknown frame returns 0 and does not increment tail_probes_sent. */
+  CHECK(zc_video_tx_send_tail_probe(ttx, (uintptr_t)g_tx_sock, &g_addr,
+                                    g_addr_len, 9999U, now_us(), false) == 0);
+  CHECK(ttx->tail_probes_sent == 0U);
+
+  static uint8_t frame[4 * ZC_FRAG_MTU + 317U];
+  fill_pattern(frame, sizeof(frame), 0x55AA77U);
+  CHECK(zc_video_tx_send_frame(ttx, (uintptr_t)g_tx_sock, &g_addr, g_addr_len,
+                               8000U, frame, sizeof(frame), true, now_us(),
+                               false) == 0);
+  collect(5);
+
+  /* Feed fragments 0..3, dropping the last fragment (frag 4). */
+  for (int i = 0; i < 5; ++i) {
+    zc_video_hdr_t hdr;
+    memcpy(&hdr, g_pkts[i], sizeof(hdr));
+    if (hdr.frag_idx == 4U) continue;
+    CHECK(zc_video_rx_feed(trx, g_pkts[i], (size_t)g_pkt_lens[i], NULL, NULL,
+                           NULL, NULL) == 0);
+  }
+  CHECK(trx->frames_completed == 0U);
+
+  /* Send Tail-Loss Probe for frame 8000 -> must retransmit only frag 4. */
+  CHECK(zc_video_tx_send_tail_probe(ttx, (uintptr_t)g_tx_sock, &g_addr,
+                                    g_addr_len, 8000U, now_us(), false) == 1);
+  CHECK(ttx->tail_probes_sent == 1U);
+  collect(1);
+
+  zc_video_hdr_t tlp_hdr;
+  memcpy(&tlp_hdr, g_pkts[0], sizeof(tlp_hdr));
+  CHECK(tlp_hdr.frame_id == 8000U);
+  CHECK(tlp_hdr.frag_idx == 4U);
+  CHECK(tlp_hdr.total_frags == 5U);
+  CHECK(tlp_hdr.payload_len == 317U);
+
+  size_t out_len = 0;
+  uint32_t out_id = 0;
+  bool out_kf = false, out_fec = true;
+  CHECK(zc_video_rx_feed(trx, g_pkts[0], (size_t)g_pkt_lens[0], &out_len,
+                         &out_id, &out_kf, &out_fec) == 1);
+  CHECK(out_id == 8000U && out_len == sizeof(frame));
+  CHECK(out_kf && !out_fec);
+  CHECK(memcmp(trx->frame_buf, frame, sizeof(frame)) == 0);
+
+  /* Duplicate TLP after completion is silently deduplicated. */
+  uint64_t dups_before = trx->dup_packets_ignored;
+  CHECK(zc_video_tx_send_tail_probe(ttx, (uintptr_t)g_tx_sock, &g_addr,
+                                    g_addr_len, 8000U, now_us(), false) == 1);
+  CHECK(ttx->tail_probes_sent == 2U);
+  collect(1);
+  CHECK(zc_video_rx_feed(trx, g_pkts[0], (size_t)g_pkt_lens[0], NULL, NULL,
+                         NULL, NULL) == 0);
+  CHECK(trx->dup_packets_ignored == dups_before + 1U);
+  CHECK(ttx->send_errors == 0U);
+
+  zc_video_rx_destroy(trx);
+  zc_video_tx_destroy(ttx);
+  free(trx);
+  free(ttx);
+  printf("[TEST] Opportunistic Tail-Loss Probe (TLP)... PASSED\n");
+}
+
+static void test_early_nack_gap(zc_video_tx_t *tx) {
+  zc_video_rx_t *orx = (zc_video_rx_t *)calloc(1, sizeof(*orx));
+  CHECK(orx != NULL);
+  CHECK(zc_video_rx_init(orx, 64U * ZC_FRAG_MTU) == 0);
+  /* 100 ms nack_delay_us, 10 ms nack_interval_us */
+  zc_video_rx_set_ordered(orx, 500000ULL, 100000ULL, 10000ULL);
+
+  static uint8_t frame[7 * ZC_FRAG_MTU + 123U];
+  fill_pattern(frame, sizeof(frame), 0xABCDEFU);
+  tx->fec_shards = 0;
+  CHECK(zc_video_tx_send_frame(tx, (uintptr_t)g_tx_sock, &g_addr, g_addr_len,
+                               9000U, frame, sizeof(frame), false, now_us(),
+                               false) == 0);
+  collect(8);
+
+  /* Index packets by frag_idx for deterministic ordering. */
+  int by_idx[8];
+  for (int i = 0; i < 8; ++i) by_idx[i] = -1;
+  for (int i = 0; i < 8; ++i) {
+    zc_video_hdr_t h;
+    memcpy(&h, g_pkts[i], sizeof(h));
+    CHECK(h.frag_idx < 8U);
+    by_idx[h.frag_idx] = i;
+  }
+
+  uint8_t nack_buf[ZC_NACK_HDR_SZ + 2U * ZC_NACK_MAX_FRAGS];
+  uint64_t t = 1000000ULL;
+
+  /* Feed frag 0, skip frag 1, feed frag 2 and frag 3 (2-packet reorder). */
+  zc_video_rx_tick(orx, t);
+  CHECK(zc_video_rx_feed(orx, g_pkts[by_idx[0]], (size_t)g_pkt_lens[by_idx[0]],
+                         NULL, NULL, NULL, NULL) == 0);
+  t += 500ULL;
+  zc_video_rx_tick(orx, t);
+  CHECK(zc_video_rx_feed(orx, g_pkts[by_idx[2]], (size_t)g_pkt_lens[by_idx[2]],
+                         NULL, NULL, NULL, NULL) == 0);
+  CHECK(zc_video_rx_build_nack(orx, nack_buf, sizeof(nack_buf)) == 0U);
+
+  t += 500ULL;
+  zc_video_rx_tick(orx, t);
+  CHECK(zc_video_rx_feed(orx, g_pkts[by_idx[3]], (size_t)g_pkt_lens[by_idx[3]],
+                         NULL, NULL, NULL, NULL) == 0);
+  /* 2-packet reorder (highest=3, missing=1 -> gap 2 < ZC_EARLY_NACK_GAP): no NACK. */
+  CHECK(zc_video_rx_build_nack(orx, nack_buf, sizeof(nack_buf)) == 0U);
+  CHECK(orx->early_nacks_built == 0U && orx->nacks_built == 0U);
+
+  /* Feed frag 4 (highest=4, missing=1 <= 4 - 3 -> gap >= 3, only 1.5 ms << 100 ms). */
+  t += 500ULL;
+  zc_video_rx_tick(orx, t);
+  CHECK(zc_video_rx_feed(orx, g_pkts[by_idx[4]], (size_t)g_pkt_lens[by_idx[4]],
+                         NULL, NULL, NULL, NULL) == 0);
+  size_t nlen = zc_video_rx_build_nack(orx, nack_buf, sizeof(nack_buf));
+  CHECK(nlen == ZC_NACK_HDR_SZ + 2U);
+  CHECK(memcmp(nack_buf, ZC_NACK_MAGIC, 4) == 0);
+  uint32_t nack_fid = 0;
+  uint16_t nack_cnt = 0, nack_frag = 0;
+  memcpy(&nack_fid, nack_buf + 4, 4);
+  memcpy(&nack_cnt, nack_buf + 8, 2);
+  memcpy(&nack_frag, nack_buf + 10, 2);
+  CHECK(nack_fid == 9000U && nack_cnt == 1U && nack_frag == 1U);
+  CHECK(orx->early_nacks_built == 1U && orx->nacks_built == 1U);
+
+  /* Rate-limited by nack_interval_us right after firing. */
+  CHECK(zc_video_rx_build_nack(orx, nack_buf, sizeof(nack_buf)) == 0U);
+
+  /* Deliver missing frag 1 and remaining frags 5, 6, 7 -> complete byte-exact frame. */
+  const int rest[] = {1, 5, 6, 7};
+  for (size_t k = 0; k < 4U; ++k) {
+    t += 500ULL;
+    zc_video_rx_tick(orx, t);
+    int idx = by_idx[rest[k]];
+    CHECK(zc_video_rx_feed(orx, g_pkts[idx], (size_t)g_pkt_lens[idx], NULL,
+                           NULL, NULL, NULL) == 0);
+  }
+  size_t out_len = 0;
+  uint32_t out_id = 0;
+  CHECK(zc_video_rx_next(orx, &out_len, &out_id, NULL, NULL) == 1);
+  CHECK(out_id == 9000U && out_len == sizeof(frame));
+  CHECK(memcmp(orx->frame_buf, frame, sizeof(frame)) == 0);
+
+  zc_video_rx_destroy(orx);
+  free(orx);
+  printf("[TEST] Early-NACK on sequence gap >= %u... PASSED\n",
+         (unsigned)ZC_EARLY_NACK_GAP);
+}
+
+static void test_online_xor_fast_path(zc_video_tx_t *tx) {
+  zc_video_rx_t *xrx = (zc_video_rx_t *)calloc(1, sizeof(*xrx));
+  CHECK(xrx != NULL);
+  CHECK(zc_video_rx_init(xrx, 64U * ZC_FRAG_MTU) == 0);
+
+  /* Case 1: 20 fragments (19 full + 333-byte tail), missing middle frag 7,
+   * with duplicate data packets injected before parity 0 to confirm duplicates
+   * are NOT double-XORed into xor_acc. */
+  static uint8_t frame[19 * ZC_FRAG_MTU + 333U];
+  fill_pattern(frame, sizeof(frame), 0xFACE01U);
+  tx->fec_shards = 1U;
+  CHECK(zc_video_tx_send_frame(tx, (uintptr_t)g_tx_sock, &g_addr, g_addr_len,
+                               10000U, frame, sizeof(frame), true, now_us(),
+                               false) == 0);
+  collect(21);
+
+  bool delivered = false;
+  int parity_idx = -1;
+  for (int i = 0; i < 21; ++i) {
+    zc_video_hdr_t h;
+    memcpy(&h, g_pkts[i], sizeof(h));
+    if (h.flags & ZC_VIDEO_FLAG_PARITY) {
+      parity_idx = i;
+      continue;
+    }
+    if (h.frag_idx == 7U) continue; /* drop middle fragment */
+    CHECK(zc_video_rx_feed(xrx, g_pkts[i], (size_t)g_pkt_lens[i], NULL, NULL,
+                           NULL, NULL) == 0);
+    /* Re-feed frag 0 and frag 19 as duplicates to guard xor_acc idempotence. */
+    if (h.frag_idx == 0U || h.frag_idx == 19U) {
+      CHECK(zc_video_rx_feed(xrx, g_pkts[i], (size_t)g_pkt_lens[i], NULL, NULL,
+                             NULL, NULL) == 0);
+    }
+  }
+  CHECK(parity_idx >= 0 && xrx->dup_packets_ignored == 2U);
+  size_t out_len = 0;
+  uint32_t out_id = 0;
+  bool out_kf = false, out_fec = false;
+  CHECK(zc_video_rx_feed(xrx, g_pkts[parity_idx], (size_t)g_pkt_lens[parity_idx],
+                         &out_len, &out_id, &out_kf, &out_fec) == 1);
+  CHECK(out_id == 10000U && out_len == sizeof(frame) && out_kf && out_fec);
+  CHECK(memcmp(xrx->frame_buf, frame, sizeof(frame)) == 0);
+  delivered = true;
+  CHECK(delivered);
+
+  /* Case 2: Missing short non-8-byte-aligned tail (13 bytes) with parity 0. */
+  const uint16_t drop_tail[] = {19};
+  CHECK(roundtrip(tx, xrx, 10001U, 19U * ZC_FRAG_MTU + 13U, 1, drop_tail, 1));
+
+  /* Case 3: Single-fragment non-8-byte-aligned frame (77 bytes) recovered from parity 0. */
+  const uint16_t drop_only[] = {0};
+  CHECK(roundtrip(tx, xrx, 10002U, 77U, 1, drop_only, 1));
+
+  /* Case 4: Single erasure with parity 0 lost (falls back to Cauchy parity 1). */
+  const uint16_t drop_p0_and_d3[] = {3, 20};
+  CHECK(roundtrip(tx, xrx, 10003U, 19U * ZC_FRAG_MTU + 13U, 2, drop_p0_and_d3, 2));
+
+  zc_video_rx_destroy(xrx);
+  free(xrx);
+  printf("[TEST] Online streaming XOR fast-path recovery... PASSED\n");
+}
+
 int main(void) {
 #ifdef _WIN32
   WSADATA wsa;
@@ -310,6 +645,11 @@ int main(void) {
   test_fec_recovery(tx, rx);
   test_header_validation(rx);
   test_slice_does_not_clobber_frame(tx, rx);
+  test_e2e_tx_seal_encryption(tx, rx);
+  test_pace_wait_callback();
+  test_tail_loss_probe();
+  test_early_nack_gap(tx);
+  test_online_xor_fast_path(tx);
   CHECK(tx->send_errors == 0);
 
   zc_video_rx_destroy(rx);

@@ -132,17 +132,40 @@ static void test_adpcm_codec_and_ring(void) {
   free(ring);
 }
 
+static void test_clipboard_wire_roundtrip(void) {
+  const char *msg = "Hello Parsec/Moonlight Killer — éàù UTF-8!";
+  uint8_t pkt[ZC_CLIPBOARD_HDR_SIZE + ZC_CLIPBOARD_MAX_BYTES];
+  int plen = zc_clipboard_pack(99U, msg, strlen(msg), pkt, sizeof(pkt));
+  assert(plen == (int)(ZC_CLIPBOARD_HDR_SIZE + strlen(msg)));
+  assert(memcmp(pkt, ZC_CLIPBOARD_MAGIC, 4) == 0);
+
+  uint32_t seq = 0;
+  char out[ZC_CLIPBOARD_MAX_BYTES + 1U];
+  int dlen = zc_clipboard_unpack(pkt, (size_t)plen, &seq, out, sizeof(out));
+  assert(dlen == (int)strlen(msg));
+  assert(seq == 99U);
+  assert(strcmp(out, msg) == 0);
+
+  /* Truncated or bad magic must fail */
+  assert(zc_clipboard_unpack(pkt, (size_t)plen - 1U, &seq, out, sizeof(out)) < 0);
+  pkt[0] = 'X';
+  assert(zc_clipboard_unpack(pkt, (size_t)plen, &seq, out, sizeof(out)) < 0);
+}
+
 static void test_device_enumeration_smoke(void) {
   FILE *tmp = tmpfile();
   if (tmp) {
     zc_periph_print_devices(tmp);
     rewind(tmp);
-    char line[256];
+    char line[512];
     bool saw_display = false;
+    bool saw_gpu = false;
     while (fgets(line, (int)sizeof(line), tmp)) {
       if (strncmp(line, "DISPLAY|", 8) == 0) saw_display = true;
+      if (strncmp(line, "GPU|", 4) == 0) saw_gpu = true;
     }
     assert(saw_display);
+    assert(saw_gpu);
     fclose(tmp);
   }
 }
@@ -151,8 +174,9 @@ int main(void) {
   test_input_wire_roundtrip();
   test_gamepad_wire_roundtrip();
   test_scancode_mapping();
+  test_clipboard_wire_roundtrip();
   test_adpcm_codec_and_ring();
   test_device_enumeration_smoke();
-  printf("test_periph passed (wire + scancodes + ADPCM + SPSC ring + enumeration).\n");
+  printf("test_periph passed (wire + scancodes + clipboard + ADPCM + SPSC ring + GPU/display enumeration).\n");
   return 0;
 }
