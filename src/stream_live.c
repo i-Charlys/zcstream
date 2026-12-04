@@ -313,6 +313,11 @@ static const char *zp_nat_name(zpsync_nat_type_e nat) {
   }
 }
 
+static void zp_stream_log_cb(const char *msg, void *user) {
+  (void)user;
+  log_out("[ZPSYNC] %s\n", msg);
+}
+
 static int zp_connect_peer(const zpsync_stream_opts_t *opts, zpsync_result_s *out_res) {
   zpsync_config_s cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -324,8 +329,10 @@ static int zp_connect_peer(const zpsync_stream_opts_t *opts, zpsync_result_s *ou
   cfg.disable_sentinel = opts->disable_sentinel;
   cfg.force_birthday = opts->force_birthday;
   cfg.birthday_sockets = ZPSYNC_BIRTHDAY_DEFAULT_SOCKETS;
-  cfg.dht_timeout_ms = 20000U;
+  cfg.dht_timeout_ms = 120000U;
   cfg.punch_timeout_ms = 15000U;
+  cfg.log_cb = zp_stream_log_cb;
+  cfg.log_user = NULL;
 
   log_out("[ZPSYNC] Connecting (%s)...\n",
           cfg.manual_peer_ip ? cfg.manual_peer_ip : "Mainline DHT + STUN");
