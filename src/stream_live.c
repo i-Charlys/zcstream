@@ -359,6 +359,11 @@ typedef struct {
   bool active;
   rudp_crypto_ctx_s *ctx;
   uint64_t rx_auth_drops;
+  bool have_hs_ctx;
+  uint64_t zp_session_id;
+  uint64_t zp_local_nonce;
+  uint8_t zp_local_eph_pub[ZPSYNC_X25519_BYTES];
+  uint64_t last_ack_echo_us;
 #ifdef _WIN32
   CRITICAL_SECTION mu;
 #else
@@ -419,9 +424,9 @@ static int zp_send_pkt(zp_crypto_guard_t *g, zc_sock_t sock, bool connected,
     uint8_t wire[4200U + RUDP_CRYPTO_OVERHEAD_BYTES];
     zp_guard_lock(g);
     int slen = rudp_crypto_seal(g->ctx, NULL, 0, buf, len, wire, sizeof(wire));
+    int rc = (slen > 0) ? send(sock, (const char *)wire, slen, 0) : -1;
     zp_guard_unlock(g);
-    if (slen <= 0) return -1;
-    return send(sock, (const char *)wire, slen, 0);
+    return rc;
   }
   if (connected || !dst) {
     return send(sock, (const char *)buf, (int)len, 0);
@@ -453,6 +458,31 @@ static int zp_recv_pkt(zp_crypto_guard_t *g, zc_sock_t sock, bool connected,
     if (have_base_key && rlen == (int)ZPSYNC_HS_WIRE_BYTES) {
       zpsync_hs_msg_s hs_tmp;
       if (zpsync_hs_open(zp_base_key, raw, (size_t)rlen, &hs_tmp) == 0) {
+        if (connected && g->have_hs_ctx &&
+            hs_tmp.msg_type == ZPSYNC_HS_TYPE_SYN_ACK &&
+            g->zp_session_id != 0ULL &&
+            hs_tmp.session_id == g->zp_session_id) {
+          uint64_t now_us = qpc_now_us();
+          if (now_us - g->last_ack_echo_us >= 20000ULL) {
+            uint8_t ack_nonce[ZPSYNC_NONCE_BYTES];
+            if (zpsync_random_bytes(ack_nonce, sizeof(ack_nonce)) == 0) {
+              zpsync_hs_msg_s ack_msg = {.msg_type = ZPSYNC_HS_TYPE_ACK,
+                                         .flags = 0,
+                                         .hop_epoch = 0,
+                                         .session_id = g->zp_session_id,
+                                         .peer_nonce = g->zp_local_nonce};
+              memcpy(ack_msg.ephemeral_pub, g->zp_local_eph_pub,
+                     ZPSYNC_X25519_BYTES);
+              uint8_t ack_wire[ZPSYNC_HS_WIRE_BYTES];
+              if (zpsync_hs_seal(zp_base_key, ack_nonce, &ack_msg, ack_wire,
+                                 sizeof(ack_wire)) > 0) {
+                (void)send(sock, (const char *)ack_wire, (int)ZPSYNC_HS_WIRE_BYTES,
+                           0);
+                g->last_ack_echo_us = now_us;
+              }
+            }
+          }
+        }
         return 0; /* discard residual handshake packet */
       }
     }
@@ -572,6 +602,7 @@ typedef struct {
   bool use_connected_sock;
   bool auto_listen;
   bool client_attached;
+  bool peer_detached;
   uint64_t last_client_activity_us;
 #ifdef _WIN32
   volatile LONG client_attached_atomic;
@@ -747,6 +778,11 @@ static void sender_poll_ctrl(sender_ctrl_t *c) {
         c->client_attached = false;
         zc_atomic_store_bool_rel(&c->client_attached_atomic, false);
         log_out("[SENDER] Client detached — returning to standby\n");
+      } else if (c->use_connected_sock && !c->peer_detached) {
+        c->peer_detached = true;
+        c->client_attached = false;
+        zc_atomic_store_bool_rel(&c->client_attached_atomic, false);
+        log_out("[SENDER] ZPSync peer detached (ZCBY) — stopping session\n");
       }
       continue;
     }
@@ -939,6 +975,11 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
     tx_sock = (zc_sock_t)zp_res.sock;
     zp_guard.active = true;
     zp_guard.ctx = &zp_res.crypto;
+    zp_guard.have_hs_ctx = true;
+    zp_guard.zp_session_id = zp_res.session_id;
+    zp_guard.zp_local_nonce = zp_res.local_nonce;
+    memcpy(zp_guard.zp_local_eph_pub, zp_res.local_eph_pub,
+           ZPSYNC_X25519_BYTES);
     int sndbuf = 8 * 1024 * 1024;
     int rcvbuf = 8 * 1024 * 1024;
     setsockopt(tx_sock, SOL_SOCKET, SO_SNDBUF, (const char *)&sndbuf, sizeof(sndbuf));
@@ -1186,11 +1227,13 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
   double enc_us_sum = 0.0;
   uint64_t enc_us_cnt = 0;
   uint32_t enc_fail_streak = 0;
+  uint64_t last_auth_drops_tx = 0;
   bool was_attached = ctl.client_attached;
   for (uint32_t f = 0; stream_keep_running(); ++f) {
     if (max_frames > 0 && frames_sent >= max_frames) break;
 
     sender_poll_ctrl(&ctl);
+    if (ctl.peer_detached) break;
     if (ctl.auto_listen && ctl.client_attached &&
         qpc_now_us() - ctl.last_client_activity_us > 5000000ULL) {
       ctl.client_attached = false;
@@ -1345,6 +1388,13 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
               (unsigned long long)ctl.gp_updates_rx,
               (unsigned long long)zc_atomic_load_u64(&ctl.audio_pkts_tx),
               (unsigned long long)ctl.mic_pkts_rx);
+      if (zp_guard.rx_auth_drops > last_auth_drops_tx) {
+        uint64_t delta = zp_guard.rx_auth_drops - last_auth_drops_tx;
+        last_auth_drops_tx = zp_guard.rx_auth_drops;
+        log_out("[ZPSYNC] rx_auth_drops=%llu (+%llu/s)\n",
+                (unsigned long long)last_auth_drops_tx,
+                (unsigned long long)delta);
+      }
       last_report_us = now_us;
       frames_period = 0;
       bytes_period = 0;
@@ -1549,6 +1599,11 @@ static int run_receiver(stream_codec_t codec, const char *host, uint16_t port,
     rx_sock = (zc_sock_t)zp_res.sock;
     zp_guard.active = true;
     zp_guard.ctx = &zp_res.crypto;
+    zp_guard.have_hs_ctx = true;
+    zp_guard.zp_session_id = zp_res.session_id;
+    zp_guard.zp_local_nonce = zp_res.local_nonce;
+    memcpy(zp_guard.zp_local_eph_pub, zp_res.local_eph_pub,
+           ZPSYNC_X25519_BYTES);
     int rcvbuf = 8 * 1024 * 1024;
     int sndbuf = 8 * 1024 * 1024;
     setsockopt(rx_sock, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));
@@ -1666,7 +1721,11 @@ static int run_receiver(stream_codec_t codec, const char *host, uint16_t port,
   uint64_t last_ping_us = 0;
   uint64_t last_attach_us = 0;
   uint64_t prev_drops = 0;
-  double live_rtt_ms = zp_active ? (double)zp_res.rtt_ms : 0.0;
+  uint64_t last_auth_drops_rx = 0;
+  double live_rtt_ms =
+      (zp_active && zp_res.rtt_ms > 0U && zp_res.rtt_ms < 2000U)
+          ? (double)zp_res.rtt_ms
+          : 0.0;
   bool need_sync = false;
   uint32_t last_rx_fid = 0; /* id of the last frame handed to the decoder */
 
@@ -2028,6 +2087,13 @@ static int run_receiver(stream_codec_t codec, const char *host, uint16_t port,
               (unsigned long long)gp_tx_cnt,
               (unsigned long long)audio_rx_cnt,
               (unsigned long long)zc_atomic_load_u64(&rxp.mic_tx));
+      if (zp_guard.rx_auth_drops > last_auth_drops_rx) {
+        uint64_t delta = zp_guard.rx_auth_drops - last_auth_drops_rx;
+        last_auth_drops_rx = zp_guard.rx_auth_drops;
+        log_out("[ZPSYNC] rx_auth_drops=%llu (+%llu/s)\n",
+                (unsigned long long)last_auth_drops_rx,
+                (unsigned long long)delta);
+      }
       last_report_us = now_us;
       frames_period = 0;
       bytes_period = 0;
