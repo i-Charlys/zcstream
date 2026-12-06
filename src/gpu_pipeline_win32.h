@@ -200,6 +200,8 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *pipe);
 typedef void (*gpu_input_cb_t)(const zc_input_event_t *ev, void *userdata);
 void gpu_pipeline_set_display_index(uint32_t display_idx);
 void gpu_pipeline_set_input_callback(gpu_pipeline_t *pipe, gpu_input_cb_t cb, void *userdata);
+uint32_t gpu_pipeline_get_mod_mask(const gpu_pipeline_t *pipe);
+void gpu_pipeline_flush_release_all(gpu_pipeline_t *pipe);
 void gpu_pipeline_set_mouse_relative(gpu_pipeline_t *pipe, bool relative);
 bool gpu_pipeline_get_mouse_relative(gpu_pipeline_t *pipe);
 void gpu_pipeline_set_fullscreen(gpu_pipeline_t *pipe, bool fullscreen);
@@ -208,8 +210,37 @@ typedef enum {
   ZC_HOTKEY_TOGGLE_HUD = 1,
   ZC_HOTKEY_REQUEST_RESYNC = 2,
   ZC_HOTKEY_TOGGLE_MUTE = 3,
-  ZC_HOTKEY_SWITCH_DISPLAY = 4
+  ZC_HOTKEY_SWITCH_DISPLAY = 4,
+  ZC_HOTKEY_TOGGLE_IMMERSIVE = 5
 } gpu_hotkey_action_t;
+
+typedef enum {
+  ZC_SCALE_FIT = 0,
+  ZC_SCALE_STRETCH = 1,
+  ZC_SCALE_FILL = 2,
+  ZC_SCALE_INTEGER = 3
+} zc_scale_mode_t;
+
+typedef enum {
+  ZC_VSYNC_OFF = 0,
+  ZC_VSYNC_ON = 1,
+  ZC_VSYNC_ADAPTIVE = 2
+} zc_vsync_mode_t;
+
+typedef struct {
+  uint32_t seq;
+  int32_t x;
+  int32_t y;
+  uint16_t width;
+  uint16_t height;
+  uint8_t visible;
+  uint8_t kind;
+  uint16_t data_len;
+  uint32_t shape_hash;
+  uint8_t data[1024];
+} zc_cursor_pkt_t;
+
+typedef void (*gpu_file_drop_cb_t)(const char *path, void *userdata);
 
 typedef void (*gpu_hotkey_cb_t)(gpu_hotkey_action_t action, uint32_t arg, void *userdata);
 
@@ -236,6 +267,22 @@ int gpu_pipeline_switch_display(gpu_pipeline_t *pipe, uint32_t display_idx);
 
 /** Optional FILE* for mirroring GPU pipeline error logs to a log file. */
 void gpu_pipeline_set_log_file(void *stdio_file);
+
+int gpu_pipeline_create_hevc(gpu_pipeline_t **out_pipe, uint32_t width, uint32_t height,
+                             uint32_t fps, uint32_t bitrate_bps, bool show_window,
+                             gpu_pipeline_info_t *out_info);
+void gpu_pipeline_set_scale_mode(gpu_pipeline_t *pipe, zc_scale_mode_t mode);
+void gpu_pipeline_set_vsync_mode(gpu_pipeline_t *pipe, zc_vsync_mode_t mode);
+void gpu_pipeline_set_full_range(gpu_pipeline_t *pipe, bool full_range);
+void gpu_pipeline_set_input_tuning(gpu_pipeline_t *pipe, float mouse_sens,
+                                   bool natural_scroll, bool swap_meta_ctrl,
+                                   bool unicode_ime);
+void gpu_pipeline_set_immersive(gpu_pipeline_t *pipe, bool enable);
+bool gpu_pipeline_get_immersive(const gpu_pipeline_t *pipe);
+void gpu_pipeline_set_separate_cursor(gpu_pipeline_t *pipe, bool enable);
+bool gpu_pipeline_poll_cursor_update(gpu_pipeline_t *pipe, zc_cursor_pkt_t *out_cur);
+void gpu_pipeline_apply_remote_cursor(gpu_pipeline_t *pipe, const zc_cursor_pkt_t *cur);
+void gpu_pipeline_set_file_drop_callback(gpu_pipeline_t *pipe, gpu_file_drop_cb_t cb, void *userdata);
 
 uint64_t qpc_now_us(void);
 

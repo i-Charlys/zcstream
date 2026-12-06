@@ -29,6 +29,8 @@ typedef int zc_sock_t;
 
 #include "zcrudp_video_bridge.h"
 #include "zcvid_zcrudp_bridge.h"
+#include "zcvid_vm_graph.h"
+#include "zc_pkt_zcv_validator.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -176,36 +178,52 @@ int zc_video_tx_init(zc_video_tx_t *tx, size_t pool_pages,
   if (impair) {
     tx->impair = *impair;
   }
-#ifdef _WIN32
-  tx->pool_backing = (uint8_t *)VirtualAlloc(
-      NULL, pool_pages * RUDP_PAGE_SIZE, MEM_COMMIT | MEM_RESERVE,
-      PAGE_READWRITE);
+  size_t pool_bytes = pool_pages * RUDP_PAGE_SIZE;
+  tx->pool_backing = (uint8_t *)zc_vm_os_reserve(pool_bytes);
   if (!tx->pool_backing) {
     return -1;
   }
-  /* Best effort: locking fails without a raised working-set quota. */
-  (void)VirtualLock(tx->pool_backing, pool_pages * RUDP_PAGE_SIZE);
-#else
-  void *mem = mmap(NULL, pool_pages * RUDP_PAGE_SIZE, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (mem == MAP_FAILED) {
-    return -1;
-  }
-  tx->pool_backing = (uint8_t *)mem;
-  (void)mlock(tx->pool_backing, pool_pages * RUDP_PAGE_SIZE);
-#endif
-
-  if (rudp_page_pool_init(&tx->page_pool, tx->pool_backing, pool_pages) != 0 ||
-      rudp_pacer_init(&tx->pacer, initial_bps / 8U, min_bps / 8U, max_bps / 8U,
-                      2000U, now_us) != 0) {
-#ifdef _WIN32
-    VirtualFree(tx->pool_backing, 0, MEM_RELEASE);
-#else
-    munmap(tx->pool_backing, pool_pages * RUDP_PAGE_SIZE);
-#endif
+  if (!zc_vm_os_commit(tx->pool_backing, pool_bytes, false)) {
+    zc_vm_os_release(tx->pool_backing, pool_bytes);
     tx->pool_backing = NULL;
     return -1;
   }
+#ifdef _WIN32
+  /* Best effort: locking fails without a raised working-set quota. */
+  (void)VirtualLock(tx->pool_backing, pool_bytes);
+#else
+  (void)mlock(tx->pool_backing, pool_bytes);
+#endif
+
+  if (rudp_page_pool_init(&tx->page_pool, tx->pool_backing, pool_pages) != 0 ||
+      rudp_pacer_hull_init(&tx->pacer_hull, initial_bps / 8U, min_bps / 8U,
+                           max_bps / 8U, 2000U, 30000000ULL,
+                           now_us) != 0) {
+#ifdef _WIN32
+    (void)VirtualUnlock(tx->pool_backing, pool_bytes);
+#else
+    (void)munlock(tx->pool_backing, pool_bytes);
+#endif
+    zc_vm_os_release(tx->pool_backing, pool_bytes);
+    tx->pool_backing = NULL;
+    return -1;
+  }
+  (void)rudp_ge_init(&tx->ge_est, 0U);
+  uint32_t link_Bps = max_bps / 8U;
+  uint32_t video_Bps = initial_bps / 8U;
+  if (video_Bps > link_Bps) video_Bps = link_Bps;
+  uint32_t crit_Bps = (link_Bps > 500000U) ? 500000U : (link_Bps / 4U);
+  rudp_sched_config_s scfg = {
+      .link_rate_bps = link_Bps,
+      .video_rate_bps = video_Bps,
+      .wakeup_theta_us = 200U,
+      .crit_burst_bytes = 256U,
+      .crit_rate_bps = crit_Bps,
+      .max_low_pkt_bytes = 1404U,
+      .crit_reserve_bytes = 2808U,
+      .max_tokens_bytes = 16384U,
+  };
+  tx->mixed_sched_ready = (rudp_mixed_sched_init(&tx->mixed_sched, &scfg, now_us) == 0);
   return 0;
 }
 
@@ -344,14 +362,16 @@ void zc_video_tx_destroy(zc_video_tx_t *tx) {
     tx->rio_ready = false;
   }
   if (tx->pool_backing) {
-    VirtualUnlock(tx->pool_backing, tx->pool_pages * RUDP_PAGE_SIZE);
-    VirtualFree(tx->pool_backing, 0, MEM_RELEASE);
+    size_t pool_bytes = tx->pool_pages * RUDP_PAGE_SIZE;
+    (void)VirtualUnlock(tx->pool_backing, pool_bytes);
+    zc_vm_os_release(tx->pool_backing, pool_bytes);
     tx->pool_backing = NULL;
   }
 #else
   if (tx->pool_backing) {
-    (void)munlock(tx->pool_backing, tx->pool_pages * RUDP_PAGE_SIZE);
-    munmap(tx->pool_backing, tx->pool_pages * RUDP_PAGE_SIZE);
+    size_t pool_bytes = tx->pool_pages * RUDP_PAGE_SIZE;
+    (void)munlock(tx->pool_backing, pool_bytes);
+    zc_vm_os_release(tx->pool_backing, pool_bytes);
     tx->pool_backing = NULL;
   }
 #endif
@@ -431,7 +451,7 @@ static bool tx_emit(zc_video_tx_t *tx, zc_sock_t sock, const struct sockaddr *ds
     }
   } else {
 #ifdef _WIN32
-    if (tx->rio_ready) {
+    if (tx->rio_ready && sock == ((zc_rio_state_t *)tx->rio_state)->sock) {
       ok = rio_queue_datagram(tx, hdr, hdr_len, payload, payload_len);
     } else {
       WSABUF bufs[2];
@@ -512,16 +532,17 @@ static uint64_t bridge_now_us(void) {
  * parity shards and resends) against the SCReAM/L4S pacer budget. */
 static void tx_pace_packet(zc_video_tx_t *tx, uint32_t wire_bytes,
                            uint64_t *cur_us) {
-  if (!tx || wire_bytes == 0U || tx->pacer.rate_bytes_per_sec == 0U) return;
-  bool can = rudp_pacer_refill_and_can_send(&tx->pacer, *cur_us, wire_bytes);
-  if (!can && !tx->pacer.owd_initialized &&
-      (uint64_t)tx->pacer.inflight_bytes + wire_bytes > tx->pacer.cwnd_bytes) {
+  if (!tx || wire_bytes == 0U || tx->pacer_hull.base.rate_bytes_per_sec == 0U) return;
+  bool can = rudp_pacer_hull_refill_and_can_send(&tx->pacer_hull, *cur_us, wire_bytes);
+  if (!can && !tx->pacer_hull.base.owd_initialized &&
+      (uint64_t)tx->pacer_hull.base.inflight_bytes + wire_bytes >
+          tx->pacer_hull.base.cwnd_bytes) {
     /* Callers without an ACK/OWD feedback loop cannot drain inflight_bytes. */
-    tx->pacer.inflight_bytes = 0U;
-    can = rudp_pacer_refill_and_can_send(&tx->pacer, *cur_us, wire_bytes);
+    tx->pacer_hull.base.inflight_bytes = 0U;
+    can = rudp_pacer_hull_refill_and_can_send(&tx->pacer_hull, *cur_us, wire_bytes);
   }
   if (!can) {
-    uint32_t wait_us = rudp_pacer_next_wait_us(&tx->pacer, wire_bytes);
+    uint32_t wait_us = rudp_pacer_hull_next_wait_us(&tx->pacer_hull, wire_bytes);
     if (wait_us > 0U && wait_us != UINT32_MAX) {
       tx_flush(tx);
       if (wait_us > 50000U) wait_us = 50000U;
@@ -553,10 +574,10 @@ static void tx_pace_packet(zc_video_tx_t *tx, uint32_t wire_bytes,
       }
       uint64_t elapsed = bridge_now_us() - t0;
       *cur_us += (elapsed > 0U) ? elapsed : wait_us;
-      (void)rudp_pacer_refill_and_can_send(&tx->pacer, *cur_us, wire_bytes);
+      (void)rudp_pacer_hull_refill_and_can_send(&tx->pacer_hull, *cur_us, wire_bytes);
     }
   }
-  (void)rudp_pacer_consume(&tx->pacer, wire_bytes);
+  (void)rudp_pacer_hull_consume(&tx->pacer_hull, wire_bytes);
 }
 
 static void enqueue_delayed_pkt(zc_video_tx_t *tx, const zc_video_hdr_t *hdr,
@@ -710,21 +731,61 @@ int zc_video_tx_send_frame(zc_video_tx_t *tx, uintptr_t udp_sock,
   /* Parity shards cover the longest fragment (shorter ones are zero-padded). */
   uint16_t parity_len = (total_frags > 1U) ? (uint16_t)ZC_FRAG_MTU : tail_len;
 
-  uint8_t parity_data[ZC_MAX_PARITY_SHARDS][ZC_FRAG_MTU];
-  for (uint8_t p = 0; p < tx->fec_shards; ++p) {
-    memset(parity_data[p], 0, ZC_FRAG_MTU);
-  }
-
   zc_sock_t sock = (zc_sock_t)udp_sock;
   const struct sockaddr *dst = (const struct sockaddr *)dst_addr;
   uint64_t cur_us = now_us;
+
+  uint8_t effective_fec = tx->fec_shards;
+  bool use_mp_split = false;
+  uint16_t mp_k1 = total_frags;
+  uint16_t mp_r1 = 0U;
+  if (tx->mp_enabled && tx->mp_dst2_len > 0) {
+    rudp_mp_split_plan_s plan;
+    memset(&plan, 0, sizeof(plan));
+    int mp_rc = rudp_multipath_plan_cauchy_split(
+        &tx->mp, 0U, 1U, total_frags, (uint16_t)ZC_MAX_PARITY_SHARDS,
+        (uint16_t)(sizeof(zc_video_hdr_t) + ZC_FRAG_MTU), 12000ULL,
+        tx->mp_rate1_bps, tx->mp_rate2_bps, (1U << 30) / 200U, 65536U / 8U,
+        &plan);
+    if (mp_rc == RUDP_OK && plan.feasible &&
+        (uint32_t)plan.k1 + (uint32_t)plan.k2 == (uint32_t)total_frags) {
+      uint16_t r_tot = (uint16_t)(plan.r1 + plan.r2);
+      if (r_tot < (uint16_t)tx->fec_shards) {
+        r_tot = (uint16_t)tx->fec_shards;
+        if (plan.r1 + plan.r2 < r_tot) {
+          plan.r1 = (uint16_t)(plan.r1 + (r_tot - (plan.r1 + plan.r2)));
+        }
+      }
+      if (r_tot > ZC_MAX_PARITY_SHARDS) {
+        uint16_t r1_scaled = (uint16_t)(((uint32_t)plan.r1 * ZC_MAX_PARITY_SHARDS) / r_tot);
+        if (r1_scaled > ZC_MAX_PARITY_SHARDS) r1_scaled = ZC_MAX_PARITY_SHARDS;
+        plan.r1 = r1_scaled;
+        plan.r2 = (uint16_t)(ZC_MAX_PARITY_SHARDS - r1_scaled);
+        r_tot = ZC_MAX_PARITY_SHARDS;
+      }
+      effective_fec = (uint8_t)r_tot;
+      mp_k1 = plan.k1;
+      mp_r1 = plan.r1;
+      tx->mp_last_plan = plan;
+      tx->mp_plans_computed++;
+      use_mp_split = true;
+    }
+  }
+
+  uint8_t parity_data[ZC_MAX_PARITY_SHARDS][ZC_FRAG_MTU];
+  for (uint8_t p = 0; p < effective_fec; ++p) {
+    memset(parity_data[p], 0, ZC_FRAG_MTU);
+  }
 
   zc_video_hdr_t hdr;
   hdr.magic = ZC_VIDEO_MAGIC;
   hdr.tail_len = tail_len;
   hdr.frame_id = frame_id;
   hdr.total_frags = total_frags;
-  hdr.parity_count = tx->fec_shards;
+  hdr.parity_count = effective_fec;
+
+  zc_sock_t sock2 = (zc_sock_t)tx->mp_sock2;
+  const struct sockaddr *dst2 = (const struct sockaddr *)tx->mp_dst2;
 
   /* Data fragments point straight at the caller's bitstream (no staging copy
    * on the WSASendTo path; RIO copies once into its registered ring). */
@@ -733,24 +794,38 @@ int zc_video_tx_send_frame(zc_video_tx_t *tx, uintptr_t udp_sock,
     const uint8_t *src_slice = bitstream + (size_t)i * ZC_FRAG_MTU;
     uint16_t chunk = expected_frag_len(i, total_frags, tail_len);
 
-    for (uint8_t p = 0; p < tx->fec_shards; ++p) {
+    for (uint8_t p = 0; p < effective_fec; ++p) {
       rudp_gf256_xor_scaled(parity_data[p], src_slice, chunk, cauchy_coeff(p, i));
     }
 
     hdr.frag_idx = i;
     hdr.payload_len = chunk;
     tx_pace_packet(tx, (uint32_t)(sizeof(hdr) + hdr.payload_len), &cur_us);
-    emit_with_impair(tx, sock, dst, dst_addr_len, &hdr, src_slice, cur_us,
-                     apply_impair);
+    if (tx->mp_enabled && use_mp_split && i >= mp_k1) {
+      emit_with_impair(tx, sock2, dst2, tx->mp_dst2_len, &hdr, src_slice,
+                       cur_us, apply_impair);
+      tx->mp_pkts_path2++;
+    } else {
+      emit_with_impair(tx, sock, dst, dst_addr_len, &hdr, src_slice, cur_us,
+                       apply_impair);
+      if (tx->mp_enabled) tx->mp_pkts_path1++;
+    }
   }
 
   hdr.flags |= ZC_VIDEO_FLAG_PARITY;
   hdr.payload_len = parity_len;
-  for (uint8_t p = 0; p < tx->fec_shards; ++p) {
+  for (uint8_t p = 0; p < effective_fec; ++p) {
     hdr.frag_idx = (uint16_t)(total_frags + p);
     tx_pace_packet(tx, (uint32_t)(sizeof(hdr) + hdr.payload_len), &cur_us);
-    emit_with_impair(tx, sock, dst, dst_addr_len, &hdr, parity_data[p], cur_us,
-                     apply_impair);
+    if (tx->mp_enabled && (!use_mp_split || p >= mp_r1)) {
+      emit_with_impair(tx, sock2, dst2, tx->mp_dst2_len, &hdr, parity_data[p],
+                       cur_us, apply_impair);
+      tx->mp_pkts_path2++;
+    } else {
+      emit_with_impair(tx, sock, dst, dst_addr_len, &hdr, parity_data[p],
+                       cur_us, apply_impair);
+      if (tx->mp_enabled) tx->mp_pkts_path1++;
+    }
   }
 
   /* One kernel doorbell for the whole frame on the RIO path. */
@@ -912,10 +987,120 @@ int zc_video_tx_send_tail_probe(zc_video_tx_t *tx, uintptr_t udp_sock,
   return 1;
 }
 
+void zc_video_tx_on_ack_at(zc_video_tx_t *tx, uint64_t now_us, uint32_t owd_us,
+                           uint32_t acked_bytes, uint8_t ce_marked) {
+  if (!tx) return;
+  uint64_t sample_us = now_us;
+  if (tx->pacer_hull.hull.initialized && sample_us < tx->pacer_hull.hull.last_t_us) {
+    sample_us = tx->pacer_hull.hull.last_t_us;
+  }
+  (void)rudp_pacer_hull_on_owd(&tx->pacer_hull, sample_us, owd_us, acked_bytes,
+                               ce_marked);
+  uint32_t pkts = acked_bytes / ZC_FRAG_MTU;
+  if (pkts == 0U) pkts = 1U;
+  uint8_t state = ce_marked ? RUDP_ACKVEC_RECV_CE : RUDP_ACKVEC_RECV;
+  while (pkts > 0U) {
+    uint8_t chunk = (pkts > RUDP_ACKVEC_MAX_RUN_LEN)
+                        ? (uint8_t)RUDP_ACKVEC_MAX_RUN_LEN
+                        : (uint8_t)pkts;
+    uint8_t run = rudp_ackvec_entry_make(state, chunk);
+    (void)rudp_ge_ingest_runs(&tx->ge_est, &run, 1U, NULL, NULL);
+    pkts -= chunk;
+  }
+}
+
 void zc_video_tx_on_ack(zc_video_tx_t *tx, uint32_t owd_us,
                         uint32_t acked_bytes, uint8_t ce_marked) {
   if (!tx) return;
-  (void)rudp_pacer_on_owd_sample(&tx->pacer, owd_us, acked_bytes, ce_marked);
+  zc_video_tx_on_ack_at(tx, bridge_now_us(), owd_us, acked_bytes, ce_marked);
+}
+
+void zc_video_tx_on_nack(zc_video_tx_t *tx, uint32_t lost_frags) {
+  if (!tx || lost_frags == 0U) return;
+  uint32_t rem = lost_frags;
+  while (rem > 0U) {
+    uint8_t chunk = (rem > RUDP_ACKVEC_MAX_RUN_LEN)
+                        ? (uint8_t)RUDP_ACKVEC_MAX_RUN_LEN
+                        : (uint8_t)rem;
+    uint8_t run = rudp_ackvec_entry_make(RUDP_ACKVEC_LOST, chunk);
+    (void)rudp_ge_ingest_runs(&tx->ge_est, &run, 1U, NULL, NULL);
+    rem -= chunk;
+  }
+  if (tx->mixed_sched_ready && tx->mixed_sched.video.active) {
+    uint16_t delta = (lost_frags > (uint32_t)UINT16_MAX)
+                         ? UINT16_MAX
+                         : (uint16_t)lost_frags;
+    (void)rudp_mixed_sched_report_video_loss(&tx->mixed_sched, delta);
+  }
+}
+
+int zc_video_tx_recommend_fec(zc_video_tx_t *tx, uint32_t frame_id,
+                              uint16_t k_src, uint64_t rem_deadline_us,
+                              uint32_t target_fail_q30, uint16_t max_r,
+                              rudp_fec_alloc_plan_s *out_plan) {
+  if (!tx || !out_plan) return -1;
+  uint32_t pacer_bps = tx->pacer_hull.base.rate_bytes_per_sec;
+  if (pacer_bps == 0U) return -1;
+  int rc = rudp_fec_allocate_frame(
+      &tx->ge_est, frame_id, k_src, (uint16_t)(sizeof(zc_video_hdr_t) + ZC_FRAG_MTU),
+      rem_deadline_us, pacer_bps, target_fail_q30, max_r, out_plan);
+  if (rc == 0) tx->ge_fec_allocs++;
+  return rc;
+}
+
+int zc_video_tx_recommend_fec_closed_loop(zc_video_tx_t *tx, uint32_t frame_id,
+                                          uint16_t k_src,
+                                          uint64_t rem_deadline_us,
+                                          uint32_t target_fail_q30,
+                                          uint16_t max_r,
+                                          rudp_fec_alloc_plan_s *out_plan) {
+  if (!tx || !out_plan) return -1;
+  uint32_t pacer_bps = tx->pacer_hull.base.rate_bytes_per_sec;
+  if (pacer_bps == 0U) return -1;
+  int rc = rudp_fec_allocate_frame_closed_loop(
+      &tx->ge_est, frame_id, k_src, (uint16_t)(sizeof(zc_video_hdr_t) + ZC_FRAG_MTU),
+      rem_deadline_us, pacer_bps, target_fail_q30, max_r, out_plan);
+  if (rc == 0) tx->ge_fec_allocs++;
+  return rc;
+}
+
+int zc_video_tx_enable_multipath(zc_video_tx_t *tx, uintptr_t sock2,
+                                 const void *dst2_addr, int dst2_len,
+                                 uint32_t rate1_bps, uint32_t rate2_bps) {
+  if (!tx || !dst2_addr || dst2_len <= 0 ||
+      dst2_len > (int)sizeof(tx->mp_dst2)) {
+    return -1;
+  }
+  if (rudp_multipath_init(&tx->mp, 0x5A56U, RUDP_MP_ECF_SPRAY) != RUDP_OK ||
+      rudp_multipath_add_path(&tx->mp, 0U, 4U, 1U) != RUDP_OK ||
+      rudp_multipath_add_path(&tx->mp, 1U, 2U, 2U) != RUDP_OK) {
+    return -1;
+  }
+  /* Seed nominal RTTs so first frame plan works before live feedback arrives. */
+  (void)rudp_multipath_on_feedback(&tx->mp, 0U, 4U, false, 1U);
+  (void)rudp_multipath_on_feedback(&tx->mp, 1U, 8U, false, 1U);
+  tx->mp_sock2 = sock2;
+  memcpy(tx->mp_dst2, dst2_addr, (size_t)dst2_len);
+  tx->mp_dst2_len = dst2_len;
+  uint32_t r1 = rate1_bps ? rate1_bps : tx->pacer_hull.base.rate_bytes_per_sec;
+  if (r1 == 0U) r1 = 3125000U;
+  uint32_t r2 = rate2_bps ? rate2_bps : (r1 / 2U);
+  if (r2 == 0U) r2 = 1250000U;
+  tx->mp_rate1_bps = r1;
+  tx->mp_rate2_bps = r2;
+  tx->mp_enabled = true;
+  return 0;
+}
+
+void zc_video_tx_mp_feedback(zc_video_tx_t *tx, uint8_t path_id,
+                             uint32_t rtt_ms, bool lost, uint32_t now_ms) {
+  if (!tx || !tx->mp_enabled) return;
+  (void)rudp_multipath_on_feedback(&tx->mp, path_id, rtt_ms, lost, now_ms);
+}
+
+uint64_t zc_video_tx_mixed_sched_wc_delay_us(const zc_video_tx_t *tx) {
+  if (!tx || !tx->mixed_sched_ready) return UINT64_MAX;
+  return rudp_mixed_sched_wc_delay_us(&tx->mixed_sched.cfg);
 }
 
 void zc_rate_budget_init(zc_rate_budget_t *rb, const zc_video_tx_t *tx, uint32_t link_bps) {
@@ -951,20 +1136,19 @@ int zc_video_rx_init(zc_video_rx_t *rx, size_t max_frame_bytes) {
   memset(rx, 0, sizeof(*rx));
   rx->last_completed_frame_id = UINT32_MAX;
   rx->frame_cap = max_frame_bytes;
+  size_t ps = zc_vm_os_page_size();
+  size_t slot_reserve = zc_vm_align_up(max_frame_bytes, ps);
+  size_t c0_raw = (ZC_RX_SLOT_COMMIT < max_frame_bytes) ? ZC_RX_SLOT_COMMIT : max_frame_bytes;
+  size_t c0 = zc_vm_align_up(c0_raw, ps);
+  if (c0 > slot_reserve) c0 = slot_reserve;
+  rx->slot_reserve = slot_reserve;
+  rx->slot_retain_bytes = c0;
+
   for (uint32_t i = 0; i < ZC_RX_SLOTS; ++i) {
     zc_video_rx_slot_t *s = &rx->slots[i];
-#ifdef _WIN32
-    /* Address space only: a slot commits what its largest frame needed, so
-     * the slots that only ever see small frames stay small. */
-    s->buf = (uint8_t *)VirtualAlloc(NULL, max_frame_bytes, MEM_RESERVE, PAGE_READWRITE);
-#else
-    /* Anonymous mmap is demand-paged on Linux and macOS: untouched pages
-     * consume no physical RAM. */
-    void *mem = mmap(NULL, max_frame_bytes, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    s->buf = (mem == MAP_FAILED) ? NULL : (uint8_t *)mem;
-    s->buf_committed = (mem == MAP_FAILED) ? 0U : max_frame_bytes;
-#endif
+    /* Reserve address space only; slots 1..31 start at 0 committed bytes. */
+    s->buf = (uint8_t *)zc_vm_os_reserve(slot_reserve);
+    s->buf_committed = 0U;
     s->parity_buf = (uint8_t *)malloc(ZC_MAX_PARITY_SHARDS * ZC_FRAG_MTU);
     s->frag_lens = (uint16_t *)malloc(ZC_MAX_FRAGS_PER_FRAME * sizeof(uint16_t));
     s->frag_present = (uint8_t *)malloc(ZC_MAX_FRAGS_PER_FRAME);
@@ -973,55 +1157,53 @@ int zc_video_rx_init(zc_video_rx_t *rx, size_t max_frame_bytes) {
       return -1;
     }
   }
-#ifdef _WIN32
   /* Slot 0 is what callers read before any frame completed. */
-  if (!VirtualAlloc(rx->slots[0].buf, max_frame_bytes, MEM_COMMIT, PAGE_READWRITE)) {
-    zc_video_rx_destroy(rx);
-    return -1;
-  }
-  rx->slots[0].buf_committed = max_frame_bytes;
-  /* The other slots get ZC_RX_SLOT_COMMIT committed and touched now, so
-   * that receiving an ordinary frame never commits or faults pages in the
-   * receive path; only a frame larger than that still commits more. */
-  for (uint32_t i = 1; i < ZC_RX_SLOTS; ++i) {
-    zc_video_rx_slot_t *s = &rx->slots[i];
-    size_t c = (ZC_RX_SLOT_COMMIT < max_frame_bytes) ? ZC_RX_SLOT_COMMIT : max_frame_bytes;
-    if (VirtualAlloc(s->buf, c, MEM_COMMIT, PAGE_READWRITE)) {
-      memset(s->buf, 0, c);
-      s->buf_committed = c;
+  if (c0 > 0U) {
+    if (!zc_vm_os_commit(rx->slots[0].buf, c0, false)) {
+      zc_video_rx_destroy(rx);
+      return -1;
     }
+    memset(rx->slots[0].buf, 0, c0_raw);
+    rx->slots[0].buf_committed = c0;
   }
-#else
-  for (uint32_t i = 1; i < ZC_RX_SLOTS; ++i) {
-    size_t c = (ZC_RX_SLOT_COMMIT < max_frame_bytes) ? ZC_RX_SLOT_COMMIT : max_frame_bytes;
-    memset(rx->slots[i].buf, 0, c);
-  }
-#endif
   for (uint32_t i = 0; i < ZC_RX_SLOTS; ++i) {
     memset(rx->slots[i].parity_buf, 0, ZC_MAX_PARITY_SHARDS * ZC_FRAG_MTU);
     memset(rx->slots[i].frag_lens, 0, ZC_MAX_FRAGS_PER_FRAME * sizeof(uint16_t));
     memset(rx->slots[i].frag_present, 0, ZC_MAX_FRAGS_PER_FRAME);
   }
-  memset(rx->slots[0].buf, 0, (ZC_RX_SLOT_COMMIT < max_frame_bytes) ? ZC_RX_SLOT_COMMIT : max_frame_bytes);
   rx->frame_buf = rx->slots[0].buf;
   return 0;
 }
 
 void zc_video_rx_destroy(zc_video_rx_t *rx) {
   if (!rx) return;
+  size_t rel_bytes = rx->slot_reserve ? rx->slot_reserve
+                                      : zc_vm_align_up(rx->frame_cap, zc_vm_os_page_size());
   for (uint32_t i = 0; i < ZC_RX_SLOTS; ++i) {
     zc_video_rx_slot_t *s = &rx->slots[i];
-#ifdef _WIN32
-    if (s->buf) VirtualFree(s->buf, 0, MEM_RELEASE);
-#else
-    if (s->buf) munmap(s->buf, rx->frame_cap);
-#endif
+    if (s->buf) zc_vm_os_release(s->buf, rel_bytes);
     free(s->parity_buf);
     free(s->frag_lens);
     free(s->frag_present);
     memset(s, 0, sizeof(*s));
   }
   rx->frame_buf = NULL;
+}
+
+static void rx_decommit_slot_excess(zc_video_rx_t *rx, zc_video_rx_slot_t *s,
+                                    size_t retain_bytes) {
+  if (!rx || !s || !s->buf || s->buf == rx->frame_buf) return;
+  size_t ps = zc_vm_os_page_size();
+  size_t retain_aligned = zc_vm_align_up(retain_bytes, ps);
+  if (retain_aligned > rx->slot_reserve) retain_aligned = rx->slot_reserve;
+  if (s->buf_committed > retain_aligned) {
+    size_t decommit_bytes = s->buf_committed - retain_aligned;
+    if (zc_vm_os_decommit(s->buf + retain_aligned, decommit_bytes)) {
+      s->buf_committed = retain_aligned;
+      rx->vm_decommits++;
+      rx->vm_decommit_bytes += (uint64_t)decommit_bytes;
+    }
+  }
 }
 
 /* Gives up on whatever the slot holds. */
@@ -1031,22 +1213,26 @@ static void rx_release_slot(zc_video_rx_t *rx, zc_video_rx_slot_t *s) {
     rx->frames_dropped++;
   }
   s->used = false;
+  rx_decommit_slot_excess(rx, s, rx->slot_retain_bytes);
 }
 
-static bool rx_start_frame(zc_video_rx_slot_t *s, const zc_video_hdr_t *hdr,
-                           size_t frame_cap) {
-#ifdef _WIN32
+static bool rx_start_frame(zc_video_rx_t *rx, zc_video_rx_slot_t *s,
+                           const zc_video_hdr_t *hdr) {
+  size_t ps = zc_vm_os_page_size();
+  size_t step = zc_vm_align_up(256U * 1024U, ps);
   size_t need = (size_t)hdr->total_frags * ZC_FRAG_MTU;
-  if (need > frame_cap) need = frame_cap;
-  if (need > s->buf_committed) {
-    need = (need + 0xFFFFFU) & ~(size_t)0xFFFFFU; /* 1 MB steps */
-    if (need > frame_cap) need = frame_cap;
-    if (!VirtualAlloc(s->buf, need, MEM_COMMIT, PAGE_READWRITE)) return false;
-    s->buf_committed = need;
+  if (need > rx->frame_cap) need = rx->frame_cap;
+  size_t need_aligned = zc_vm_align_up(need, step);
+  if (need_aligned > rx->slot_reserve) need_aligned = rx->slot_reserve;
+
+  if (need_aligned > s->buf_committed) {
+    size_t delta = need_aligned - s->buf_committed;
+    if (!zc_vm_os_commit(s->buf + s->buf_committed, delta, false)) return false;
+    s->buf_committed = need_aligned;
+  } else if (need_aligned <= rx->slot_retain_bytes &&
+             s->buf_committed > rx->slot_retain_bytes) {
+    rx_decommit_slot_excess(rx, s, rx->slot_retain_bytes);
   }
-#else
-  (void)frame_cap;
-#endif
   s->used = true;
   s->complete = false;
   s->fec_used = false;
@@ -1088,7 +1274,7 @@ static zc_video_rx_slot_t *rx_slot_for(zc_video_rx_t *rx, const zc_video_hdr_t *
         /* Known so far only as a gap: this is its first datagram. */
         uint64_t first_us = s->first_us, last_nack_us = s->last_nack_us;
         uint64_t last_rx_us = s->last_rx_us;
-        if (!rx_start_frame(s, hdr, rx->frame_cap)) return NULL;
+        if (!rx_start_frame(rx, s, hdr)) return NULL;
         s->first_us = first_us;
         s->last_nack_us = last_nack_us;
         s->last_rx_us = last_rx_us;
@@ -1105,7 +1291,7 @@ static zc_video_rx_slot_t *rx_slot_for(zc_video_rx_t *rx, const zc_video_hdr_t *
     rx_release_slot(rx, oldest);
     free_slot = oldest;
   }
-  if (!rx_start_frame(free_slot, hdr, rx->frame_cap)) return NULL;
+  if (!rx_start_frame(rx, free_slot, hdr)) return NULL;
   free_slot->first_us = rx->now_us;
   free_slot->last_rx_us = 0;
   free_slot->complete_us = 0;
@@ -1244,16 +1430,12 @@ static bool rx_recover_cauchy(zc_video_rx_slot_t *rx, size_t frame_cap) {
   return true;
 }
 
-/* Parses and sanity-checks one datagram header. */
+/* Parses and sanity-checks one datagram header via certified Lean 4 validator. */
 static bool rx_parse_hdr(const uint8_t *pkt, size_t pkt_len, zc_video_hdr_t *hdr) {
-  if (pkt_len < sizeof(*hdr)) return false;
+  if (!hdr) return false;
+  if (zc_pkt_zcv_validate_video_pkt(pkt, pkt_len) != ZC_PKT_ZCV_OK) return false;
   memcpy(hdr, pkt, sizeof(*hdr));
-  return hdr->magic == ZC_VIDEO_MAGIC && hdr->total_frags != 0 &&
-         hdr->total_frags <= ZC_MAX_FRAGS_PER_FRAME &&
-         hdr->tail_len != 0 && hdr->tail_len <= ZC_FRAG_MTU &&
-         hdr->payload_len <= ZC_FRAG_MTU &&
-         hdr->parity_count <= ZC_MAX_PARITY_SHARDS &&
-         pkt_len >= sizeof(*hdr) + hdr->payload_len;
+  return true;
 }
 
 void zc_video_rx_set_ordered(zc_video_rx_t *rx, uint64_t hold_us,
@@ -1333,8 +1515,17 @@ int zc_video_rx_next(zc_video_rx_t *rx, size_t *out_len, uint32_t *out_frame_id,
     if (out_frame_id) *out_frame_id = o->frame_id;
     if (out_keyframe) *out_keyframe = (o->flags & ZC_VIDEO_FLAG_KEYFRAME) != 0;
     if (out_fec_used) *out_fec_used = o->fec_used;
+    uint8_t *prev_frame_buf = rx->frame_buf;
     rx->frame_buf = o->buf;
     o->used = false;
+    if (prev_frame_buf && prev_frame_buf != rx->frame_buf) {
+      for (uint32_t si = 0; si < ZC_RX_SLOTS; ++si) {
+        if (rx->slots[si].buf == prev_frame_buf && !rx->slots[si].used) {
+          rx_decommit_slot_excess(rx, &rx->slots[si], rx->slot_retain_bytes);
+          break;
+        }
+      }
+    }
     rx->recent_ids[rx->recent_pos] = o->frame_id;
     rx->recent_pos = (rx->recent_pos + 1U) % ZC_RX_RECENT;
     if (rx->recent_count < ZC_RX_RECENT) rx->recent_count++;
@@ -1507,8 +1698,17 @@ int zc_video_rx_feed(zc_video_rx_t *rx, const uint8_t *pkt, size_t pkt_len,
   if (out_keyframe) *out_keyframe = (s->flags & ZC_VIDEO_FLAG_KEYFRAME) != 0;
   if (out_fec_used) *out_fec_used = fec_used;
 
+  uint8_t *prev_frame_buf = rx->frame_buf;
   rx->frame_buf = s->buf;
   s->used = false;
+  if (prev_frame_buf && prev_frame_buf != rx->frame_buf) {
+    for (uint32_t si = 0; si < ZC_RX_SLOTS; ++si) {
+      if (rx->slots[si].buf == prev_frame_buf && !rx->slots[si].used) {
+        rx_decommit_slot_excess(rx, &rx->slots[si], rx->slot_retain_bytes);
+        break;
+      }
+    }
+  }
   rx->recent_ids[rx->recent_pos] = s->frame_id;
   rx->recent_pos = (rx->recent_pos + 1U) % ZC_RX_RECENT;
   if (rx->recent_count < ZC_RX_RECENT) rx->recent_count++;

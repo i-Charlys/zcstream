@@ -16,6 +16,7 @@
 #define ZC_MATH_LINK_CTRL_H
 
 #include "zc_hahn_weil_rc.h"
+#include "zcvid_kv_cert.h"
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -313,6 +314,26 @@ static inline bool zc_math_link_ctrl_should_tail_probe(
                      (c->last_loss_us != 0ULL && now_us >= c->last_loss_us &&
                       now_us - c->last_loss_us < 4000000ULL);
   return recent_loss && (c->rtt_grad_ms < 8.0);
+}
+
+static inline zc_kv_coupled_cert_t zc_math_link_ctrl_certify_csr(
+    const double *M,
+    const double *b_base,
+    const double *delta_b,
+    double delta_b_l2_ub,
+    const uint32_t *adj_off,
+    const uint32_t *adj_nbr,
+    size_t n,
+    uint8_t *out_s_star,
+    double *out_x_u) {
+#if defined(__AVX2__)
+  const bool use_avx2 = true;
+#else
+  const bool use_avx2 = false;
+#endif
+  return zc_kv_certify_coupled_ug(
+      M, b_base, delta_b, delta_b_l2_ub, adj_off, adj_nbr, n,
+      use_avx2, out_s_star, out_x_u);
 }
 
 #ifdef __cplusplus

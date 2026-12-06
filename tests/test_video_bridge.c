@@ -609,6 +609,123 @@ static void test_online_xor_fast_path(zc_video_tx_t *tx) {
   printf("[TEST] Online streaming XOR fast-path recovery... PASSED\n");
 }
 
+static size_t total_rx_committed_bytes(const zc_video_rx_t *rx) {
+  size_t sum = 0U;
+  for (uint32_t i = 0U; i < ZC_RX_SLOTS; ++i) {
+    sum += rx->slots[i].buf_committed;
+  }
+  return sum;
+}
+
+static void feed_synth_frame(zc_video_rx_t *rx, uint32_t frame_id,
+                             const uint8_t *data, size_t len, bool kf,
+                             bool expect_complete) {
+  uint16_t total_frags = (uint16_t)((len + ZC_FRAG_MTU - 1U) / ZC_FRAG_MTU);
+  uint16_t tail_len = (uint16_t)(len - (size_t)(total_frags - 1U) * ZC_FRAG_MTU);
+  uint8_t pkt[sizeof(zc_video_hdr_t) + ZC_FRAG_MTU];
+  for (uint16_t f = 0U; f < total_frags; ++f) {
+    zc_video_hdr_t hdr;
+    hdr.magic = ZC_VIDEO_MAGIC;
+    hdr.tail_len = tail_len;
+    hdr.frame_id = frame_id;
+    hdr.frag_idx = f;
+    hdr.total_frags = total_frags;
+    hdr.payload_len = (f + 1U == total_frags) ? tail_len : (uint16_t)ZC_FRAG_MTU;
+    hdr.flags = kf ? ZC_VIDEO_FLAG_KEYFRAME : 0U;
+    hdr.parity_count = 0U;
+    memcpy(pkt, &hdr, sizeof(hdr));
+    memcpy(pkt + sizeof(hdr), data + (size_t)f * ZC_FRAG_MTU, hdr.payload_len);
+
+    size_t out_len = 0U;
+    uint32_t out_fid = 0U;
+    bool out_kf = false;
+    int rc = zc_video_rx_feed(rx, pkt, sizeof(hdr) + hdr.payload_len,
+                              &out_len, &out_fid, &out_kf, NULL);
+    if (f + 1U < total_frags) {
+      CHECK(rc == 0);
+    } else if (expect_complete) {
+      CHECK(rc == 1);
+      CHECK(out_fid == frame_id && out_len == len && out_kf == kf);
+      CHECK(memcmp(rx->frame_buf, data, len) == 0);
+    }
+  }
+}
+
+static void test_vm_ring_commit_decommit(void) {
+  const size_t max_4k_bytes = 8U * 1024U * 1024U; /* 8 MiB per slot = 256 MiB VA */
+  zc_video_rx_t *vrx = (zc_video_rx_t *)calloc(1, sizeof(*vrx));
+  uint8_t *kf_buf = (uint8_t *)malloc(4U * 1024U * 1024U);
+  uint8_t *pf_buf = (uint8_t *)malloc(64U * 1024U);
+  CHECK(vrx && kf_buf && pf_buf);
+  CHECK(zc_video_rx_init(vrx, max_4k_bytes) == 0);
+
+  /* At idle: slot 0 has slot_retain_bytes (1 MiB); slots 1..31 have 0 committed! */
+  CHECK(vrx->slots[0].buf_committed == vrx->slot_retain_bytes);
+  CHECK(vrx->slots[0].buf_committed >= 1024U * 1024U);
+  for (uint32_t i = 1U; i < ZC_RX_SLOTS; ++i) {
+    CHECK(vrx->slots[i].buf != NULL);
+    CHECK(vrx->slots[i].buf_committed == 0U);
+  }
+  size_t idle_commit = total_rx_committed_bytes(vrx);
+  CHECK(idle_commit == vrx->slot_retain_bytes);
+
+  /* Feed 4 MiB 4K keyframes into multiple slots (1-frag partial across slots 1..4) */
+  fill_pattern(kf_buf, 4U * 1024U * 1024U, 0x4B46U);
+  fill_pattern(pf_buf, 64U * 1024U, 0x5046U);
+  uint32_t total_kf_frags = (uint32_t)((4U * 1024U * 1024U + ZC_FRAG_MTU - 1U) / ZC_FRAG_MTU);
+  uint16_t kf_tail = (uint16_t)(4U * 1024U * 1024U - (size_t)(total_kf_frags - 1U) * ZC_FRAG_MTU);
+  for (uint32_t k = 1U; k <= 4U; ++k) {
+    uint8_t pkt[sizeof(zc_video_hdr_t) + ZC_FRAG_MTU];
+    zc_video_hdr_t hdr;
+    hdr.magic = ZC_VIDEO_MAGIC;
+    hdr.tail_len = kf_tail;
+    hdr.frame_id = k;
+    hdr.frag_idx = 0U;
+    hdr.total_frags = (uint16_t)total_kf_frags;
+    hdr.payload_len = ZC_FRAG_MTU;
+    hdr.flags = ZC_VIDEO_FLAG_KEYFRAME;
+    hdr.parity_count = 0U;
+    memcpy(pkt, &hdr, sizeof(hdr));
+    memcpy(pkt + sizeof(hdr), kf_buf, ZC_FRAG_MTU);
+    CHECK(zc_video_rx_feed(vrx, pkt, sizeof(hdr) + ZC_FRAG_MTU, NULL, NULL, NULL, NULL) == 0);
+  }
+  size_t burst_commit = total_rx_committed_bytes(vrx);
+  CHECK(burst_commit >= 16U * 1024U * 1024U);
+
+  /* Complete a 4 MiB keyframe on frame 10 -> drops older incomplete 1..4 and decommits excess! */
+  feed_synth_frame(vrx, 10U, kf_buf, 4U * 1024U * 1024U, true, true);
+  CHECK(vrx->vm_decommits > 0ULL);
+  CHECK(vrx->vm_decommit_bytes > 0ULL);
+
+  /* Deliver 36 small 64 KiB P-frames: frame 10's slot must shrink back to slot_retain_bytes */
+  for (uint32_t f = 11U; f <= 46U; ++f) {
+    feed_synth_frame(vrx, f, pf_buf, 64U * 1024U, false, true);
+  }
+  size_t post_p_commit = total_rx_committed_bytes(vrx);
+  CHECK(post_p_commit < burst_commit);
+  for (uint32_t i = 0U; i < ZC_RX_SLOTS; ++i) {
+    CHECK(vrx->slots[i].buf_committed <= vrx->slot_retain_bytes);
+  }
+
+  /* Re-commit a subsequent 4 MiB keyframe after decommit to confirm zero-copy regrowth */
+  feed_synth_frame(vrx, 47U, kf_buf, 4U * 1024U * 1024U, true, true);
+  feed_synth_frame(vrx, 48U, pf_buf, 64U * 1024U, false, true);
+  for (uint32_t i = 0U; i < ZC_RX_SLOTS; ++i) {
+    if (vrx->slots[i].buf != vrx->frame_buf) {
+      CHECK(vrx->slots[i].buf_committed <= vrx->slot_retain_bytes);
+    }
+  }
+
+  printf("[TEST] Problem #1 VM ring commit/decommit (idle=%zu KB -> burst=%zu KB -> post-P=%zu KB, decommits=%llu)... PASSED\n",
+         idle_commit / 1024U, burst_commit / 1024U, post_p_commit / 1024U,
+         (unsigned long long)vrx->vm_decommits);
+
+  zc_video_rx_destroy(vrx);
+  free(pf_buf);
+  free(kf_buf);
+  free(vrx);
+}
+
 int main(void) {
 #ifdef _WIN32
   WSADATA wsa;
@@ -650,6 +767,7 @@ int main(void) {
   test_tail_loss_probe();
   test_early_nack_gap(tx);
   test_online_xor_fast_path(tx);
+  test_vm_ring_commit_decommit();
   CHECK(tx->send_errors == 0);
 
   zc_video_rx_destroy(rx);

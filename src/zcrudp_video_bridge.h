@@ -85,7 +85,12 @@ typedef struct {
   uint8_t *pool_backing;
   size_t pool_pages;
   rudp_page_pool_s page_pool;
-  rudp_pacer_s pacer;
+  rudp_pacer_hull_s pacer_hull;
+  rudp_ge_estimator_s ge_est;
+  rudp_mixed_sched_s mixed_sched;
+  bool mixed_sched_ready;
+  uint64_t ge_fec_allocs;
+  uint64_t sched_video_drops;
   uint8_t fec_shards; /* 0..ZC_MAX_PARITY_SHARDS */
   zc_net_impair_t impair;
   int burst_remaining;
@@ -119,6 +124,18 @@ typedef struct {
   bool pace_wait_active;
   uint64_t pace_wait_calls;
   uint64_t tail_probes_sent;
+  /* Dual-link P3 Multipath Joint Cauchy Split state */
+  rudp_multipath_s mp;
+  bool mp_enabled;
+  uintptr_t mp_sock2;
+  uint8_t mp_dst2[128];
+  int mp_dst2_len;
+  uint32_t mp_rate1_bps;
+  uint32_t mp_rate2_bps;
+  rudp_mp_split_plan_s mp_last_plan;
+  uint64_t mp_pkts_path1;
+  uint64_t mp_pkts_path2;
+  uint64_t mp_plans_computed;
 } zc_video_tx_t;
 
 /* Frames being reassembled at the same time. Jitter and reordering interleave
@@ -181,6 +198,10 @@ typedef struct {
   uint64_t frames_dropped;
   uint64_t dup_packets_ignored;
   uint64_t ooo_packets_seen;
+  size_t slot_reserve;
+  size_t slot_retain_bytes;
+  uint64_t vm_decommits;
+  uint64_t vm_decommit_bytes;
 } zc_video_rx_t;
 
 /* The pacer runs this many times faster than the encoder's bitrate (and up
@@ -269,10 +290,59 @@ int zc_video_tx_send_tail_probe(zc_video_tx_t *tx, uintptr_t udp_sock,
                                 bool apply_impair);
 
 /**
- * Feeds an OWD + acked-bytes sample back into the SCReAM/L4S pacer.
+ * Feeds an OWD + acked-bytes sample back into the P1 convex-hull SCReAM/L4S
+ * pacer and P2 Gilbert-Elliott loss estimator.
  */
+void zc_video_tx_on_ack_at(zc_video_tx_t *tx, uint64_t now_us, uint32_t owd_us,
+                           uint32_t acked_bytes, uint8_t ce_marked);
 void zc_video_tx_on_ack(zc_video_tx_t *tx, uint32_t owd_us,
                         uint32_t acked_bytes, uint8_t ce_marked);
+
+/**
+ * Feeds lost fragment counts into the P2 Gilbert-Elliott burst estimator and
+ * P4 mixed-load scheduler parity margin tracker.
+ */
+void zc_video_tx_on_nack(zc_video_tx_t *tx, uint32_t lost_frags);
+
+/**
+ * Computes deadline-constrained Cauchy FEC parity allocation coupled to active
+ * hull pacer rate and online GE burst state. Returns 0 on success.
+ */
+int zc_video_tx_recommend_fec(zc_video_tx_t *tx, uint32_t frame_id,
+                              uint16_t k_src, uint64_t rem_deadline_us,
+                              uint32_t target_fail_q30, uint16_t max_r,
+                              rudp_fec_alloc_plan_s *out_plan);
+
+/**
+ * Closed-loop P2 allocator: when k_src cannot satisfy target_fail_q30 inside
+ * the wire/deadline budget, shrinks source block k_eff and sets media_budget_bps.
+ */
+int zc_video_tx_recommend_fec_closed_loop(zc_video_tx_t *tx, uint32_t frame_id,
+                                          uint16_t k_src,
+                                          uint64_t rem_deadline_us,
+                                          uint32_t target_fail_q30,
+                                          uint16_t max_r,
+                                          rudp_fec_alloc_plan_s *out_plan);
+
+/**
+ * Enables P3 Dual-Link Joint Cauchy Splitting across primary socket and a
+ * secondary link (sock2 / dst2_addr). Rates are in bytes/sec.
+ */
+int zc_video_tx_enable_multipath(zc_video_tx_t *tx, uintptr_t sock2,
+                                 const void *dst2_addr, int dst2_len,
+                                 uint32_t rate1_bps, uint32_t rate2_bps);
+
+/**
+ * Feeds per-path RTT and loss telemetry into P3 multipath path estimators.
+ */
+void zc_video_tx_mp_feedback(zc_video_tx_t *tx, uint8_t path_id,
+                             uint32_t rtt_ms, bool lost, uint32_t now_ms);
+
+/**
+ * Returns the P4 Strict Network Calculus worst-case Class-0 (HID/control)
+ * queuing/wakeup latency bound in microseconds.
+ */
+uint64_t zc_video_tx_mixed_sched_wc_delay_us(const zc_video_tx_t *tx);
 
 /** Retransmission request: "ZCNK", u32 frame id, u16 count, count x u16
  *  fragment indices (count 0 = the whole frame). Little endian. */

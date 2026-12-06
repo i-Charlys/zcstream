@@ -19,6 +19,8 @@
 #include "zcvid_entropy.h"
 #include "zcvid_gpu_cpu_dec.h"
 #include "zc_hahn_weil_rc.h"
+#include "zcvid_stack_advances.h"
+#include "zc_pkt_zcv_validator.h"
 #include "gpu_vulkan_probe.h"
 
 #ifdef _WIN32
@@ -1669,11 +1671,26 @@ struct gpu_pipeline_s {
   uint32_t *hw_ts_rank;
   double *hw_ts_score;
   uint8_t *hw_ts_dec;
+  uint8_t *hw_ts_arena_buf;
+  ZcStackAlloc hw_ts_arena;
+  ZcAllocRef hw_ts_eu_ref;
+  ZcAllocRef hw_ts_ev_ref;
+  ZcAllocRef hw_ts_order_ref;
+  ZcAllocRef hw_ts_rank_ref;
+  ZcAllocRef hw_ts_score_ref;
+  ZcAllocRef hw_ts_dec_ref;
+  ZcAllocRef hw_ts_scratch_ref;
+  uint8_t *hw_ts_scratch;
+  size_t hw_ts_scratch_bytes;
+  ZcCompactTree hw_ts_compact_tree;
+  bool hw_ts_compact_valid;
 
   gpu_input_cb_t input_cb;
   void *input_ud;
   gpu_hotkey_cb_t hotkey_cb;
   void *hotkey_ud;
+  zc_key_tracker_t key_tracker;
+  zc_input_ring_t input_ring;
   bool hud_visible;
   bool hud_dirty;
   gpu_hud_stats_t hud_stats;
@@ -1682,6 +1699,19 @@ struct gpu_pipeline_s {
   bool mouse_locked;
   bool fullscreen;
   uint32_t input_seq;
+  zc_scale_mode_t scale_mode;
+  zc_vsync_mode_t vsync_mode;
+  bool full_range;
+  float mouse_sens;
+  float rel_acc_x;
+  float rel_acc_y;
+  bool natural_scroll;
+  bool swap_meta_ctrl;
+  bool unicode_ime;
+  bool immersive_enabled;
+  bool separate_cursor;
+  gpu_file_drop_cb_t file_drop_cb;
+  void *file_drop_ud;
 
 #ifdef ZC_PORTABLE_HAVE_X11
   void *x11_lib;
@@ -2033,13 +2063,11 @@ static uint32_t port_ec_get_chunk(gpu_pipeline_t *p,
 static uint32_t port_ec_unpack_records(gpu_pipeline_t *p, const uint8_t *in, size_t in_len,
                                        uint32_t *out, uint32_t max_words, uint32_t ncls,
                                        bool tq_v4) {
-  if (in_len < 1U) return UINT32_MAX;
-  const bool tq_zcrb = (in[0] & 0x80U) != 0U;
-  const uint32_t chunks = in[0] & 0x7FU;
-  if (tq_zcrb && !tq_v4) return UINT32_MAX;
-  if (chunks < 1U || chunks > ZCVID_EC_MAX_CHUNKS || in_len < 1U + (size_t)chunks * 8U) {
+  if (zc_pkt_zcv_validate_ec_records_hdr(in, in_len, max_words, tq_v4) != ZC_PKT_ZCV_OK) {
     return UINT32_MAX;
   }
+  const bool tq_zcrb = (in[0] & 0x80U) != 0U;
+  const uint32_t chunks = in[0] & 0x7FU;
   const uint8_t *data = in + 1U + (size_t)chunks * 8U;
   size_t left = in_len - 1U - (size_t)chunks * 8U;
   uint32_t total_words = 0U;
@@ -2887,6 +2915,16 @@ int gpu_pipeline_create(gpu_pipeline_t **out_pipe, uint32_t width,
   return -1;
 }
 
+int gpu_pipeline_create_hevc(gpu_pipeline_t **out_pipe, uint32_t width,
+                             uint32_t height, uint32_t fps,
+                             uint32_t bitrate_bps, bool show_window,
+                             gpu_pipeline_info_t *out_info) {
+  (void)width; (void)height; (void)fps; (void)bitrate_bps; (void)show_window; (void)out_info;
+  if (out_pipe) *out_pipe = NULL;
+  port_log_err("gpu_pipeline_create_hevc: HW HEVC encoder requires Windows D3D11/NVENC/MF.\n");
+  return -1;
+}
+
 int gpu_pipeline_create_pyrowave(gpu_pipeline_t **out_pipe, uint32_t width,
                                  uint32_t height, uint32_t fps,
                                  uint32_t bitrate_bps, bool show_window,
@@ -2907,6 +2945,8 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
 
   gpu_pipeline_t *p = (gpu_pipeline_t *)calloc(1, sizeof(*p));
   if (!p) return -1;
+  zc_key_tracker_init(&p->key_tracker);
+  zc_input_ring_init(&p->input_ring);
 
   p->width = width;
   p->height = height;
@@ -2926,6 +2966,8 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
   p->num_tiles = p->tiles_x * p->tiles_y;
 
   p->show_window = show_window;
+  p->mouse_sens = 1.0f;
+  p->unicode_ime = true;
   p->force_synth = true;
   p->packed = true;
   p->entropy = true;
@@ -2975,12 +3017,54 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
   p->hw_tile_thr_scale = (uint8_t *)malloc(p->num_tiles * sizeof(uint8_t));
   if (p->hw_tile_thr_scale) memset(p->hw_tile_thr_scale, 16, p->num_tiles);
   p->hw_tile_energy = (double *)calloc(p->num_tiles, sizeof(double));
-  p->hw_ts_eu = (uint32_t *)malloc((size_t)(p->hw_ts_nodes_cap + 1U) * sizeof(uint32_t));
-  p->hw_ts_ev = (uint32_t *)malloc((size_t)(p->hw_ts_nodes_cap + 1U) * sizeof(uint32_t));
-  p->hw_ts_order = (uint32_t *)malloc((size_t)(p->hw_ts_nodes_cap + 1U) * sizeof(uint32_t));
-  p->hw_ts_rank = (uint32_t *)malloc((size_t)(p->hw_ts_nodes_cap + 1U) * sizeof(uint32_t));
-  p->hw_ts_score = (double *)malloc((size_t)(p->hw_ts_nodes_cap + 1U) * sizeof(double));
-  p->hw_ts_dec = (uint8_t *)malloc((size_t)(p->hw_ts_nodes_cap + 1U));
+
+  p->hw_ts_eu_ref      = zc_alloc_null();
+  p->hw_ts_ev_ref      = zc_alloc_null();
+  p->hw_ts_order_ref   = zc_alloc_null();
+  p->hw_ts_rank_ref    = zc_alloc_null();
+  p->hw_ts_score_ref   = zc_alloc_null();
+  p->hw_ts_dec_ref     = zc_alloc_null();
+  p->hw_ts_scratch_ref = zc_alloc_null();
+  {
+    size_t cnt_ts = (size_t)(p->hw_ts_nodes_cap + 1U);
+    size_t sz_u32 = cnt_ts * sizeof(uint32_t);
+    size_t sz_f64 = cnt_ts * sizeof(double);
+    size_t sz_u8  = cnt_ts;
+    size_t ts_scr = zcvid_sxii_treesurg_scratch_bytes(
+        p->hw_ts_nodes_cap, p->hw_ts_nodes_cap);
+    size_t arena_cap = 7U * (size_t)ZC_ALLOC_HDR_BYTES +
+                       4U * ((sz_u32 + 7U) & ~(size_t)7U) +
+                       ((sz_f64 + 7U) & ~(size_t)7U) +
+                       ((sz_u8  + 7U) & ~(size_t)7U) +
+                       ((ts_scr + 7U) & ~(size_t)7U) + 64U;
+    p->hw_ts_arena_buf = (uint8_t *)malloc(arena_cap);
+    if (p->hw_ts_arena_buf) {
+      zc_stack_alloc_init(&p->hw_ts_arena, p->hw_ts_arena_buf, (uint32_t)arena_cap, true);
+      p->hw_ts_eu_ref      = zc_stack_alloc(&p->hw_ts_arena, (uint32_t)sz_u32);
+      p->hw_ts_ev_ref      = zc_stack_alloc(&p->hw_ts_arena, (uint32_t)sz_u32);
+      p->hw_ts_order_ref   = zc_stack_alloc(&p->hw_ts_arena, (uint32_t)sz_u32);
+      p->hw_ts_rank_ref    = zc_stack_alloc(&p->hw_ts_arena, (uint32_t)sz_u32);
+      p->hw_ts_score_ref   = zc_stack_alloc(&p->hw_ts_arena, (uint32_t)sz_f64);
+      p->hw_ts_dec_ref     = zc_stack_alloc(&p->hw_ts_arena, (uint32_t)sz_u8);
+      p->hw_ts_scratch_ref = zc_stack_alloc(&p->hw_ts_arena, (uint32_t)ts_scr);
+      if (!zc_alloc_is_null(p->hw_ts_eu_ref) &&
+          !zc_alloc_is_null(p->hw_ts_ev_ref) &&
+          !zc_alloc_is_null(p->hw_ts_order_ref) &&
+          !zc_alloc_is_null(p->hw_ts_rank_ref) &&
+          !zc_alloc_is_null(p->hw_ts_score_ref) &&
+          !zc_alloc_is_null(p->hw_ts_dec_ref) &&
+          !zc_alloc_is_null(p->hw_ts_scratch_ref)) {
+        p->hw_ts_eu      = (uint32_t *)(void *)(p->hw_ts_arena_buf + p->hw_ts_eu_ref.off);
+        p->hw_ts_ev      = (uint32_t *)(void *)(p->hw_ts_arena_buf + p->hw_ts_ev_ref.off);
+        p->hw_ts_order   = (uint32_t *)(void *)(p->hw_ts_arena_buf + p->hw_ts_order_ref.off);
+        p->hw_ts_rank    = (uint32_t *)(void *)(p->hw_ts_arena_buf + p->hw_ts_rank_ref.off);
+        p->hw_ts_score   = (double   *)(void *)(p->hw_ts_arena_buf + p->hw_ts_score_ref.off);
+        p->hw_ts_dec     = p->hw_ts_arena_buf + p->hw_ts_dec_ref.off;
+        p->hw_ts_scratch = p->hw_ts_arena_buf + p->hw_ts_scratch_ref.off;
+        p->hw_ts_scratch_bytes = ts_scr;
+      }
+    }
+  }
 
   if (!p->src_yuv || !p->raw_rec_buf || !p->enc_mv_buf || !p->dec_mv_buf ||
       !p->sort_a || !p->sort_b || !p->enc_out_buf || !p->ec_scratch ||
@@ -2988,7 +3072,7 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
       !p->dec_ec_line || !p->dec_ec_lrow ||
       !p->hw_tile_qp_delta || !p->hw_tile_thr_scale || !p->hw_tile_energy ||
       !p->hw_ts_eu || !p->hw_ts_ev || !p->hw_ts_order || !p->hw_ts_rank ||
-      !p->hw_ts_score || !p->hw_ts_dec ||
+      !p->hw_ts_score || !p->hw_ts_dec || !p->hw_ts_scratch ||
       zcvid_gpu_dec_init(&p->enc_ref, width, height) != 0 ||
       zcvid_gpu_dec_init(&p->dec_state, width, height) != 0) {
     gpu_pipeline_destroy(p);
@@ -3047,8 +3131,12 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
   return 0;
 }
 
+static void port_x11_set_mouse_lock(gpu_pipeline_t *p, bool lock);
+
 void gpu_pipeline_destroy(gpu_pipeline_t *p) {
   if (!p) return;
+  if (p->mouse_locked) port_x11_set_mouse_lock(p, false);
+  gpu_pipeline_flush_release_all(p);
 #ifdef ZC_PORTABLE_HAVE_X11
   port_x11_cleanup(p);
 #endif
@@ -3070,12 +3158,24 @@ void gpu_pipeline_destroy(gpu_pipeline_t *p) {
   free(p->hw_tile_qp_delta);
   free(p->hw_tile_thr_scale);
   free(p->hw_tile_energy);
-  free(p->hw_ts_eu);
-  free(p->hw_ts_ev);
-  free(p->hw_ts_order);
-  free(p->hw_ts_rank);
-  free(p->hw_ts_score);
-  free(p->hw_ts_dec);
+  if (p->hw_ts_arena_buf) {
+    (void)zc_stack_free(&p->hw_ts_arena, p->hw_ts_scratch_ref);
+    (void)zc_stack_free(&p->hw_ts_arena, p->hw_ts_dec_ref);
+    (void)zc_stack_free(&p->hw_ts_arena, p->hw_ts_score_ref);
+    (void)zc_stack_free(&p->hw_ts_arena, p->hw_ts_rank_ref);
+    (void)zc_stack_free(&p->hw_ts_arena, p->hw_ts_order_ref);
+    (void)zc_stack_free(&p->hw_ts_arena, p->hw_ts_ev_ref);
+    (void)zc_stack_free(&p->hw_ts_arena, p->hw_ts_eu_ref);
+    free(p->hw_ts_arena_buf);
+    p->hw_ts_arena_buf = NULL;
+  }
+  p->hw_ts_eu = NULL;
+  p->hw_ts_ev = NULL;
+  p->hw_ts_order = NULL;
+  p->hw_ts_rank = NULL;
+  p->hw_ts_score = NULL;
+  p->hw_ts_dec = NULL;
+  p->hw_ts_scratch = NULL;
   free(p->hud_pixels);
   free(p);
 }
@@ -3243,6 +3343,40 @@ void gpu_pipeline_set_fullscreen(gpu_pipeline_t *p, bool fullscreen) {
 #endif
 }
 
+static void port_drain_input_ring(gpu_pipeline_t *p) {
+  if (!p) return;
+  zc_input_event_t ev;
+  while (zc_input_ring_pop(&p->input_ring, &ev)) {
+    if (p->input_cb) {
+      p->input_cb(&ev, p->input_ud);
+    }
+  }
+}
+
+static void port_push_input(gpu_pipeline_t *p, const zc_input_event_t *ev) {
+  if (!p || !ev || !p->input_cb) return;
+  if (!zc_input_ring_push(&p->input_ring, ev)) {
+    port_drain_input_ring(p);
+    (void)zc_input_ring_push(&p->input_ring, ev);
+  }
+}
+
+uint32_t gpu_pipeline_get_mod_mask(const gpu_pipeline_t *pipe) {
+  if (!pipe) return 0U;
+  return zc_key_tracker_mod_mask(&pipe->key_tracker);
+}
+
+void gpu_pipeline_flush_release_all(gpu_pipeline_t *pipe) {
+  if (!pipe) return;
+  zc_input_event_t rel_evs[520];
+  size_t n = zc_key_tracker_release_all(&pipe->key_tracker, rel_evs,
+                                        sizeof(rel_evs) / sizeof(rel_evs[0]));
+  for (size_t i = 0U; i < n; ++i) {
+    port_push_input(pipe, &rel_evs[i]);
+  }
+  port_drain_input_ring(pipe);
+}
+
 void gpu_pipeline_set_input_callback(gpu_pipeline_t *p, gpu_input_cb_t cb, void *userdata) {
   if (!p) return;
   p->input_cb = cb;
@@ -3306,6 +3440,55 @@ bool gpu_pipeline_get_mouse_relative(gpu_pipeline_t *p) {
   return p ? p->mouse_relative : false;
 }
 
+void gpu_pipeline_set_scale_mode(gpu_pipeline_t *p, zc_scale_mode_t mode) {
+  if (p) p->scale_mode = mode;
+}
+
+void gpu_pipeline_set_vsync_mode(gpu_pipeline_t *p, zc_vsync_mode_t mode) {
+  if (p) p->vsync_mode = mode;
+}
+
+void gpu_pipeline_set_full_range(gpu_pipeline_t *p, bool full_range) {
+  if (p) p->full_range = full_range;
+}
+
+void gpu_pipeline_set_input_tuning(gpu_pipeline_t *p, float mouse_sens,
+                                   bool natural_scroll, bool swap_meta_ctrl,
+                                   bool unicode_ime) {
+  if (!p) return;
+  if (mouse_sens > 0.05f && mouse_sens <= 10.0f) p->mouse_sens = mouse_sens;
+  p->natural_scroll = natural_scroll;
+  p->swap_meta_ctrl = swap_meta_ctrl;
+  p->unicode_ime = unicode_ime;
+}
+
+void gpu_pipeline_set_immersive(gpu_pipeline_t *p, bool enable) {
+  if (p) p->immersive_enabled = enable;
+}
+
+bool gpu_pipeline_get_immersive(const gpu_pipeline_t *p) {
+  return p ? p->immersive_enabled : false;
+}
+
+void gpu_pipeline_set_separate_cursor(gpu_pipeline_t *p, bool enable) {
+  if (p) p->separate_cursor = enable;
+}
+
+bool gpu_pipeline_poll_cursor_update(gpu_pipeline_t *p, zc_cursor_pkt_t *out_cur) {
+  (void)p; (void)out_cur;
+  return false;
+}
+
+void gpu_pipeline_apply_remote_cursor(gpu_pipeline_t *p, const zc_cursor_pkt_t *cur) {
+  (void)p; (void)cur;
+}
+
+void gpu_pipeline_set_file_drop_callback(gpu_pipeline_t *p, gpu_file_drop_cb_t cb, void *userdata) {
+  if (!p) return;
+  p->file_drop_cb = cb;
+  p->file_drop_ud = userdata;
+}
+
 bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
   if (!p) return false;
 #ifdef ZC_PORTABLE_HAVE_X11
@@ -3315,9 +3498,12 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
       p->p_XNextEvent(p->x11_dpy, &ev);
       if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == p->x11_wm_del) {
         if (p->mouse_locked) port_x11_set_mouse_lock(p, false);
+        gpu_pipeline_flush_release_all(p);
         p->x11_closed = true;
+        break;
       } else if (ev.type == FocusOut) {
         if (p->mouse_locked) port_x11_set_mouse_lock(p, false);
+        gpu_pipeline_flush_release_all(p);
       } else if (ev.type == ConfigureNotify) {
         uint32_t nw = (ev.xconfigure.width > 64) ? (uint32_t)ev.xconfigure.width : 64U;
         uint32_t nh = (ev.xconfigure.height > 64) ? (uint32_t)ev.xconfigure.height : 64U;
@@ -3326,13 +3512,23 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
       } else if (ev.type == KeyPress || ev.type == KeyRelease) {
         bool down = (ev.type == KeyPress);
         KeySym ks = p->p_XLookupKeysym(&ev.xkey, 0);
-        bool mods = ((ev.xkey.state & (ControlMask | Mod1Mask | ShiftMask)) ==
-                     (ControlMask | Mod1Mask | ShiftMask));
+        uint32_t mod_mask = zc_key_tracker_mod_mask(&p->key_tracker);
+        bool ctrl = (mod_mask & (ZC_MOD_LCTRL | ZC_MOD_RCTRL)) != 0U;
+        bool alt = (mod_mask & (ZC_MOD_LALT | ZC_MOD_RALT)) != 0U;
+        bool shift = (mod_mask & (ZC_MOD_LSHIFT | ZC_MOD_RSHIFT)) != 0U;
+        if (!p->input_cb) {
+          ctrl = ctrl || ((ev.xkey.state & ControlMask) != 0);
+          alt = alt || ((ev.xkey.state & Mod1Mask) != 0);
+          shift = shift || ((ev.xkey.state & ShiftMask) != 0);
+        }
+        bool mods = ctrl && alt && shift;
         if (down && (ks == XK_F11 || (mods && (ks == XK_f || ks == XK_F)))) {
+          gpu_pipeline_flush_release_all(p);
           gpu_pipeline_set_fullscreen(p, !p->fullscreen);
           continue;
         }
         if (down && (ks == XK_F9 || (mods && (ks == XK_o || ks == XK_O)))) {
+          gpu_pipeline_flush_release_all(p);
           p->hud_visible = !p->hud_visible;
           p->hud_dirty = true;
           if (p->hotkey_cb) {
@@ -3341,45 +3537,60 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
           continue;
         }
         if (down && mods && (ks == XK_r || ks == XK_R)) {
+          gpu_pipeline_flush_release_all(p);
           if (p->hotkey_cb) p->hotkey_cb(ZC_HOTKEY_REQUEST_RESYNC, 0U, p->hotkey_ud);
           continue;
         }
         if (down && mods && (ks == XK_a || ks == XK_A)) {
+          gpu_pipeline_flush_release_all(p);
           if (p->hotkey_cb) p->hotkey_cb(ZC_HOTKEY_TOGGLE_MUTE, 0U, p->hotkey_ud);
           continue;
         }
         if (down && mods && ks >= XK_1 && ks <= XK_4) {
+          gpu_pipeline_flush_release_all(p);
           if (p->hotkey_cb) p->hotkey_cb(ZC_HOTKEY_SWITCH_DISPLAY, (uint32_t)(ks - XK_1), p->hotkey_ud);
           continue;
         }
         if (down && mods && (ks == XK_m || ks == XK_M)) {
+          gpu_pipeline_flush_release_all(p);
           p->mouse_relative = !p->mouse_relative;
           port_x11_set_mouse_lock(p, p->mouse_relative);
           continue;
         }
-        if (down && mods && (ks == XK_q || ks == XK_Q)) {
-          if (p->mouse_locked) port_x11_set_mouse_lock(p, false);
-          p->x11_closed = true;
+        if (down && mods && (ks == XK_i || ks == XK_I)) {
+          gpu_pipeline_flush_release_all(p);
+          p->immersive_enabled = !p->immersive_enabled;
+          if (p->hotkey_cb) {
+            p->hotkey_cb(ZC_HOTKEY_TOGGLE_IMMERSIVE, p->immersive_enabled ? 1U : 0U, p->hotkey_ud);
+          }
           continue;
         }
-        if (!p->input_cb) {
-          if (down && ks == XK_Escape) p->x11_closed = true;
-          continue;
+        if (down && mods && (ks == XK_q || ks == XK_Q)) {
+          gpu_pipeline_flush_release_all(p);
+          if (p->mouse_locked) port_x11_set_mouse_lock(p, false);
+          p->x11_closed = true;
+          break;
         }
         if (ev.xkey.keycode >= 8U) {
           uint16_t evdev = (uint16_t)(ev.xkey.keycode - 8U);
           uint16_t set1 = 0;
           bool ext = false;
           if (zc_scancode_evdev_to_set1(evdev, &set1, &ext)) {
+            if (p->swap_meta_ctrl) {
+              if (set1 == 0x1DU && !ext) { set1 = 0x5BU; ext = true; }
+              else if (set1 == 0x5BU && ext) { set1 = 0x1DU; ext = false; }
+            }
             zc_input_event_t ie;
-            memset(&ie, 0, sizeof(ie));
-            ie.kind = ZC_INPUT_KEY;
-            ie.flags = (uint8_t)((down ? ZC_INPUT_FLAG_DOWN : 0U) |
-                                 (ext ? ZC_INPUT_FLAG_EXTENDED : 0U));
-            ie.code = set1;
-            ie.seq = ++p->input_seq;
-            p->input_cb(&ie, p->input_ud);
+            if (zc_key_tracker_on_key(&p->key_tracker, set1, ext, down, &ie) && p->input_cb) {
+              p->input_seq = ie.seq;
+              port_push_input(p, &ie);
+            }
           }
+        }
+        if (!p->input_cb && down && ks == XK_Escape) {
+          gpu_pipeline_flush_release_all(p);
+          p->x11_closed = true;
+          break;
         }
       } else if (ev.type == ButtonPress || ev.type == ButtonRelease) {
         if (!p->input_cb) continue;
@@ -3393,12 +3604,13 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
           zc_input_event_t ie;
           memset(&ie, 0, sizeof(ie));
           ie.kind = ZC_INPUT_MOUSE_WHEEL;
-          if (b == 4U) ie.y = 120;
-          else if (b == 5U) ie.y = -120;
-          else if (b == 6U) { ie.flags = ZC_INPUT_FLAG_HORIZ; ie.x = -120; }
-          else { ie.flags = ZC_INPUT_FLAG_HORIZ; ie.x = 120; }
-          ie.seq = ++p->input_seq;
-          p->input_cb(&ie, p->input_ud);
+          if (b == 4U) ie.y = p->natural_scroll ? -120 : 120;
+          else if (b == 5U) ie.y = p->natural_scroll ? 120 : -120;
+          else if (b == 6U) { ie.flags = ZC_INPUT_FLAG_HORIZ; ie.x = p->natural_scroll ? 120 : -120; }
+          else { ie.flags = ZC_INPUT_FLAG_HORIZ; ie.x = p->natural_scroll ? -120 : 120; }
+          ie.seq = zc_kt_next_seq_(&p->key_tracker);
+          p->input_seq = ie.seq;
+          port_push_input(p, &ie);
         } else {
           uint16_t mb = 0;
           if (b == 1U) mb = ZC_MOUSE_BTN_LEFT;
@@ -3408,12 +3620,10 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
           else if (b == 9U) mb = ZC_MOUSE_BTN_X2;
           if (mb != 0U) {
             zc_input_event_t ie;
-            memset(&ie, 0, sizeof(ie));
-            ie.kind = ZC_INPUT_MOUSE_BTN;
-            ie.flags = (uint8_t)(down ? ZC_INPUT_FLAG_DOWN : 0U);
-            ie.code = mb;
-            ie.seq = ++p->input_seq;
-            p->input_cb(&ie, p->input_ud);
+            if (zc_key_tracker_on_mouse_btn(&p->key_tracker, mb, down, &ie)) {
+              p->input_seq = ie.seq;
+              port_push_input(p, &ie);
+            }
           }
         }
       } else if (ev.type == MotionNotify && p->input_cb) {
@@ -3425,11 +3635,21 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
           int dx = ev.xmotion.x - cx;
           int dy = ev.xmotion.y - cy;
           if (dx != 0 || dy != 0) {
-            ie.kind = ZC_INPUT_MOUSE_REL;
-            ie.x = dx;
-            ie.y = dy;
-            ie.seq = ++p->input_seq;
-            p->input_cb(&ie, p->input_ud);
+            float sens = (p->mouse_sens > 0.05f) ? p->mouse_sens : 1.0f;
+            p->rel_acc_x += (float)dx * sens;
+            p->rel_acc_y += (float)dy * sens;
+            int ix = (int)p->rel_acc_x;
+            int iy = (int)p->rel_acc_y;
+            p->rel_acc_x -= (float)ix;
+            p->rel_acc_y -= (float)iy;
+            if (ix != 0 || iy != 0) {
+              ie.kind = ZC_INPUT_MOUSE_REL;
+              ie.x = ix;
+              ie.y = iy;
+              ie.seq = zc_kt_next_seq_(&p->key_tracker);
+              p->input_seq = ie.seq;
+              port_push_input(p, &ie);
+            }
             if (p->p_XWarpPointer) {
               p->p_XWarpPointer(p->x11_dpy, None, p->x11_win, 0, 0, 0, 0, cx, cy);
               p->p_XFlush(p->x11_dpy);
@@ -3443,14 +3663,17 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
           ie.kind = ZC_INPUT_MOUSE_ABS;
           ie.x = (int32_t)(((int64_t)mx * 65535) / (int64_t)(p->x11_win_w - 1U));
           ie.y = (int32_t)(((int64_t)my * 65535) / (int64_t)(p->x11_win_h - 1U));
-          ie.seq = ++p->input_seq;
-          p->input_cb(&ie, p->input_ud);
+          ie.seq = zc_kt_next_seq_(&p->key_tracker);
+          p->input_seq = ie.seq;
+          port_push_input(p, &ie);
         }
       }
     }
+    port_drain_input_ring(p);
     return !p->x11_closed;
   }
 #endif
+  port_drain_input_ring(p);
   return true;
 }
 
@@ -3700,8 +3923,51 @@ static void port_hahn_weil_plan_frame(gpu_pipeline_t *p, int32_t base_qp) {
   for (uint32_t pos = 0U; pos < N_ts; ++pos) rank[order[pos]] = pos;
 
   zcvid_sxii_treesurg_stats_t ts_st =
-      zcvid_sxii_treesurg_z2_mis(N_ts, eu, ev, e_idx, rank, dec);
+      zcvid_sxii_treesurg_z2_mis_scratch(N_ts, eu, ev, e_idx, rank, dec,
+                                         p->hw_ts_scratch, p->hw_ts_scratch_bytes);
   p->hw_treesurg_rounds += (uint64_t)ts_st.rounds;
+
+  if (!p->hw_ts_compact_valid) {
+    zc_compact_init_root(&p->hw_ts_compact_tree);
+    uint16_t sctu_cid[2048];
+    uint16_t ctu_cid[2048];
+    memset(sctu_cid, 0, sizeof(sctu_cid));
+    memset(ctu_cid, 0, sizeof(ctu_cid));
+    uint32_t max_l0 = (n_l0 < 2046U) ? n_l0 : 2046U;
+    for (uint32_t s_id = 0U; s_id < max_l0 && p->hw_ts_compact_tree.num_nodes < 2047U; ++s_id) {
+      uint32_t nid = zc_compact_insert_leaf(&p->hw_ts_compact_tree, 1U, s_id);
+      if (nid == ZC_COMPACT_NULL_NODE) break;
+      sctu_cid[s_id] = (uint16_t)nid;
+    }
+    for (uint32_t s_id = 0U; s_id < max_l0 && p->hw_ts_compact_tree.num_nodes < 2047U; ++s_id) {
+      if (sctu_cid[s_id] == 0U) break;
+      uint32_t sy = s_id / sctu_cols;
+      uint32_t sx = s_id % sctu_cols;
+      uint32_t c_idx = 0U;
+      for (uint32_t dy = 0U; dy < 2U && sy * 2U + dy < ctu_rows; ++dy) {
+        for (uint32_t dx = 0U; dx < 2U && sx * 2U + dx < ctu_cols; ++dx) {
+          if (p->hw_ts_compact_tree.num_nodes >= 2047U) break;
+          uint32_t c_id = (sy * 2U + dy) * ctu_cols + (sx * 2U + dx);
+          uint32_t nid = zc_compact_insert_leaf(&p->hw_ts_compact_tree, sctu_cid[s_id], c_idx++);
+          if (nid != ZC_COMPACT_NULL_NODE && c_id < 2048U) ctu_cid[c_id] = (uint16_t)nid;
+        }
+      }
+    }
+    uint32_t max_l1 = (n_l1 < 2048U) ? n_l1 : 2048U;
+    for (uint32_t c_id = 0U; c_id < max_l1 && p->hw_ts_compact_tree.num_nodes < 2047U; ++c_id) {
+      if (ctu_cid[c_id] == 0U) continue;
+      uint32_t cy = c_id / ctu_cols;
+      uint32_t cx = c_id % ctu_cols;
+      uint32_t t_idx = 0U;
+      for (uint32_t dy = 0U; dy < 2U && cy * 2U + dy < ty_cnt; ++dy) {
+        for (uint32_t dx = 0U; dx < 2U && cx * 2U + dx < tx_cnt; ++dx) {
+          if (p->hw_ts_compact_tree.num_nodes >= 2047U) break;
+          (void)zc_compact_insert_leaf(&p->hw_ts_compact_tree, ctu_cid[c_id], t_idx++);
+        }
+      }
+    }
+    p->hw_ts_compact_valid = zc_compact_verify_invariants(&p->hw_ts_compact_tree);
+  }
 
   /* 4. Budget-neutral energy-coupled QP reallocation & mild skip scaling */
   int64_t net_qp_delta = 0;

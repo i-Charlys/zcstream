@@ -14,6 +14,7 @@
 #ifndef ZC_HAHN_WEIL_RC_H
 #define ZC_HAHN_WEIL_RC_H
 
+#include "zcvid_spec_tree_flat.h"
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -451,12 +452,16 @@ static inline zcvid_sxii_ug_cert_t zcvid_sxii_project_ug_and_certify(
     }
     A[r * (k + 1u) + k] = rhs;
   }
+  bool singular = false;
   for (uint32_t col = 0u; col < k; ++col) {
     uint32_t piv = col;
     for (uint32_t r = col + 1u; r < k; ++r) {
       if (fabs(A[r * (k + 1u) + col]) > fabs(A[piv * (k + 1u) + col])) piv = r;
     }
-    if (fabs(A[piv * (k + 1u) + col]) < 1e-14) return res;
+    if (fabs(A[piv * (k + 1u) + col]) < 1e-14) {
+      singular = true;
+      break;
+    }
     if (piv != col) {
       for (uint32_t j = col; j <= k; ++j) {
         double tmp = A[col * (k + 1u) + j];
@@ -473,37 +478,82 @@ static inline zcvid_sxii_ug_cert_t zcvid_sxii_project_ug_and_certify(
     }
   }
   double x_U[64], y_U[64];
-  for (size_t i = 0u; i < n; ++i) {
-    y_U[i] = b[i] + A[comp_id[i] * (k + 1u) + k];
-    x_U[i] = ((S >> i) & 1ULL) ? y_U[i] : 0.0;
-  }
-  if (out_x_U) memcpy(out_x_U, x_U, n * sizeof(double));
-
-  double lo = 0.0, hi = 1.0;
-  double tmpA[64 * 64];
-  for (int step = 0; step < 14; ++step) {
-    double mid = 0.5 * (lo + hi);
+  if (!singular) {
     for (size_t i = 0u; i < n; ++i) {
-      for (size_t j = 0u; j < n; ++j) {
-        tmpA[i * n + j] = ((i == j) ? mid : 0.0) - M[i * n + j];
+      y_U[i] = b[i] + A[comp_id[i] * (k + 1u) + k];
+      x_U[i] = ((S >> i) & 1ULL) ? y_U[i] : 0.0;
+    }
+    if (out_x_U) memcpy(out_x_U, x_U, n * sizeof(double));
+  } else {
+    memset(x_U, 0, n * sizeof(double));
+    memset(y_U, 0, n * sizeof(double));
+    if (out_x_U) memset(out_x_U, 0, n * sizeof(double));
+  }
+
+  double gersh = 0.0;
+  double frob_sq = 0.0;
+  bool all_nonneg = true;
+  for (size_t i = 0u; i < n; ++i) {
+    double rsum = 0.0;
+    const double *row = M + i * n;
+    for (size_t j = 0u; j < n; ++j) {
+      double val = row[j];
+      if (val < 0.0) all_nonneg = false;
+      rsum += fabs(val);
+      frob_sq += val * val;
+    }
+    if (rsum > gersh) gersh = rsum;
+  }
+  double best = sqrt(frob_sq);
+  if (gersh < best) best = gersh;
+
+  if (all_nonneg && n > 0u) {
+    double v[64], mv[64];
+    for (size_t i = 0u; i < n; ++i) v[i] = 1.0;
+    for (int it = 0; it < 4; ++it) {
+      double max_ratio = 0.0;
+      double max_mv = 0.0;
+      for (size_t i = 0u; i < n; ++i) {
+        const double *row = M + i * n;
+        double acc = 0.0;
+        for (size_t j = 0u; j < n; ++j) acc += row[j] * v[j];
+        mv[i] = acc;
+        double r = acc / v[i];
+        if (r > max_ratio) max_ratio = r;
+        if (acc > max_mv) max_mv = acc;
+      }
+      if (max_ratio < best) best = max_ratio;
+      if (!(max_mv > 1e-30)) break;
+      double inv_m = 1.0 / max_mv;
+      for (size_t i = 0u; i < n; ++i) {
+        v[i] = mv[i] * inv_m + 1e-12;
       }
     }
-    if (zc_hw_is_sym_pd(tmpA, n, 1e-12)) hi = mid;
-    else lo = mid;
   }
-  res.rho_upper = hi;
+  res.rho_upper = best;
 
-  zc_hw_radii_t rad = zc_hw_exact_stability_radii(y_U, adj_mask, n);
-  res.r_l2_ug = rad.r_l2;
+  if (!singular) {
+    zc_hw_radii_t rad = zc_hw_exact_stability_radii(y_U, adj_mask, n);
+    res.r_l2_ug = rad.r_l2;
 
-  double res_sq = 0.0;
-  for (size_t i = 0u; i < n; ++i) {
-    double v = 0.0;
-    for (size_t j = 0u; j < n; ++j) v += (M[i * n + j] - M_U_loc[i * n + j]) * x_U[j];
-    res_sq += v * v;
+    double res_sq = 0.0;
+    for (size_t i = 0u; i < n; ++i) {
+      double v = 0.0;
+      for (size_t j = 0u; j < n; ++j) v += (M[i * n + j] - M_U_loc[i * n + j]) * x_U[j];
+      res_sq += v * v;
+    }
+    if (res.rho_upper < 1.0 - 1e-12) {
+      res.pert_bound_l2 = sqrt(res_sq) / (1.0 - res.rho_upper);
+      res.fixed_point_certified = (res.pert_bound_l2 < res.r_l2_ug - 1e-12);
+    } else {
+      res.pert_bound_l2 = 1e300;
+      res.fixed_point_certified = false;
+    }
+  } else {
+    res.r_l2_ug = 0.0;
+    res.pert_bound_l2 = 1e300;
+    res.fixed_point_certified = false;
   }
-  res.pert_bound_l2 = (hi < 1.0 - 1e-12) ? (sqrt(res_sq) / (1.0 - hi)) : 1e300;
-  res.fixed_point_certified = (res.pert_bound_l2 < res.r_l2_ug - 1e-12);
   return res;
 }
 
@@ -525,6 +575,537 @@ typedef struct {
   uint32_t arg1;
   uint32_t arg2;
 } zcvid_sxii_unwind_op_t;
+
+static inline size_t zc_hw_align64(size_t x) {
+  return (x + 63u) & ~(size_t)63u;
+}
+
+static inline size_t zcvid_sxii_treesurg_scratch_bytes(uint32_t n, uint32_t num_edges) {
+  if (n == 0u) return 64u;
+  size_t pool_sz = (num_edges > 0u) ? (size_t)num_edges : 1u;
+  size_t buf_b_cnt = ((size_t)n > pool_sz) ? (size_t)n : pool_sz;
+
+  size_t fb = 64u;
+  fb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  fb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  fb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  fb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  fb += zc_hw_align64(((size_t)n + 1u) * sizeof(uint32_t));
+  fb += zc_hw_align64(((size_t)n + 1u) * sizeof(uint32_t));
+  fb += zc_hw_align64(pool_sz * sizeof(zcvid_sxii_z2edge_t));
+  fb += zc_hw_align64(pool_sz * sizeof(zcvid_sxii_z2edge_t));
+  fb += zc_hw_align64((pool_sz + 1u) * sizeof(zcvid_sxii_z2edge_t));
+  fb += zc_hw_align64((size_t)n);
+  fb += zc_hw_align64((size_t)n);
+  fb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  fb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  fb += zc_hw_align64(buf_b_cnt * sizeof(uint32_t));
+  fb += zc_hw_align64((size_t)n);
+  fb += zc_hw_align64((size_t)n);
+  fb += zc_hw_align64(((size_t)n + 1u) * sizeof(zcvid_sxii_unwind_op_t));
+  fb += zc_hw_align64((2u * (size_t)n + 4u) * sizeof(uint32_t));
+
+  size_t tb = 0u;
+  if (n <= (uint32_t)ZC_SPEC_MAX_CAP) {
+    size_t tree_edges = (num_edges < n) ? (size_t)num_edges : (size_t)(n - 1u);
+    size_t adj_cnt = (tree_edges > 0u) ? (2u * tree_edges) : 1u;
+    tb = 64u;
+    tb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+    tb += zc_hw_align64(((size_t)n + 1u) * sizeof(uint32_t));
+    tb += zc_hw_align64(adj_cnt * sizeof(uint32_t));
+    tb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+    tb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+    tb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+    tb += zc_hw_align64((size_t)n * sizeof(uint16_t));
+    tb += zc_hw_align64((size_t)n * sizeof(uint16_t));
+    tb += zc_hw_align64((size_t)n * sizeof(uint32_t));
+    tb += zc_hw_align64((size_t)n);
+    tb += zc_hw_align64((size_t)n);
+    tb += zc_spec_arena_bytes_for_cap((uint16_t)n);
+    tb += zc_spec_treesurg_scratch_bytes((uint16_t)n);
+  }
+  return (tb > fb) ? tb : fb;
+}
+
+static inline zcvid_sxii_treesurg_stats_t zc_hw_treesurg_general_scratch(
+    uint32_t n,
+    const uint32_t *edge_u,
+    const uint32_t *edge_v,
+    uint32_t num_edges,
+    const uint32_t *rank,
+    uint8_t *out_dec,
+    uint8_t *aligned_base) {
+  zcvid_sxii_treesurg_stats_t st;
+  memset(&st, 0, sizeof(st));
+  st.shrink_bound_ok = true;
+
+  size_t pool_sz = (num_edges > 0u) ? (size_t)num_edges : 1u;
+  size_t buf_b_cnt = ((size_t)n > pool_sz) ? (size_t)n : pool_sz;
+  size_t off = 0u;
+
+  uint32_t *in_cap  = (uint32_t *)(void *)(aligned_base + off); off += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  uint32_t *out_cap = (uint32_t *)(void *)(aligned_base + off); off += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  uint32_t *in_deg  = (uint32_t *)(void *)(aligned_base + off); off += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  uint32_t *out_deg = (uint32_t *)(void *)(aligned_base + off); off += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  uint32_t *in_off  = (uint32_t *)(void *)(aligned_base + off); off += zc_hw_align64(((size_t)n + 1u) * sizeof(uint32_t));
+  uint32_t *out_off = (uint32_t *)(void *)(aligned_base + off); off += zc_hw_align64(((size_t)n + 1u) * sizeof(uint32_t));
+  zcvid_sxii_z2edge_t *in_pool   = (zcvid_sxii_z2edge_t *)(void *)(aligned_base + off); off += zc_hw_align64(pool_sz * sizeof(zcvid_sxii_z2edge_t));
+  zcvid_sxii_z2edge_t *out_pool  = (zcvid_sxii_z2edge_t *)(void *)(aligned_base + off); off += zc_hw_align64(pool_sz * sizeof(zcvid_sxii_z2edge_t));
+  zcvid_sxii_z2edge_t *sink_deps = (zcvid_sxii_z2edge_t *)(void *)(aligned_base + off); off += zc_hw_align64((pool_sz + 1u) * sizeof(zcvid_sxii_z2edge_t));
+  uint8_t  *active    = aligned_base + off; off += zc_hw_align64((size_t)n);
+  int8_t   *known_val = (int8_t *)(void *)(aligned_base + off); off += zc_hw_align64((size_t)n);
+  uint32_t *act_list  = (uint32_t *)(void *)(aligned_base + off); off += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  uint32_t *buf_a     = (uint32_t *)(void *)(aligned_base + off); off += zc_hw_align64((size_t)n * sizeof(uint32_t));
+  uint32_t *buf_b     = (uint32_t *)(void *)(aligned_base + off); off += zc_hw_align64(buf_b_cnt * sizeof(uint32_t));
+  uint8_t  *is_chain  = aligned_base + off; off += zc_hw_align64((size_t)n);
+  uint8_t  *vis_chain = aligned_base + off; off += zc_hw_align64((size_t)n);
+  zcvid_sxii_unwind_op_t *ops = (zcvid_sxii_unwind_op_t *)(void *)(aligned_base + off); off += zc_hw_align64(((size_t)n + 1u) * sizeof(zcvid_sxii_unwind_op_t));
+  uint32_t *layer_start = (uint32_t *)(void *)(aligned_base + off);
+
+  memset(in_cap, 0, (size_t)n * sizeof(uint32_t));
+  memset(out_cap, 0, (size_t)n * sizeof(uint32_t));
+  memset(in_deg, 0, (size_t)n * sizeof(uint32_t));
+  memset(out_deg, 0, (size_t)n * sizeof(uint32_t));
+  in_off[0] = 0u;
+  out_off[0] = 0u;
+  memset(is_chain, 0, (size_t)n);
+  memset(vis_chain, 0, (size_t)n);
+
+  for (uint32_t e = 0u; e < num_edges; ++e) {
+    uint32_t u = edge_u[e], v = edge_v[e];
+    if (rank[u] < rank[v]) { out_cap[u]++; in_cap[v]++; }
+    else                   { out_cap[v]++; in_cap[u]++; }
+  }
+  for (uint32_t i = 0u; i < n; ++i) {
+    in_off[i + 1u]  = in_off[i]  + in_cap[i];
+    out_off[i + 1u] = out_off[i] + out_cap[i];
+  }
+  for (uint32_t e = 0u; e < num_edges; ++e) {
+    uint32_t u = edge_u[e], v = edge_v[e];
+    uint32_t src = (rank[u] < rank[v]) ? u : v;
+    uint32_t dst = (rank[u] < rank[v]) ? v : u;
+    out_pool[out_off[src] + out_deg[src]].to = dst;
+    out_pool[out_off[src] + out_deg[src]].parity = 0u;
+    out_deg[src]++;
+    in_pool[in_off[dst] + in_deg[dst]].to = src;
+    in_pool[in_off[dst] + in_deg[dst]].parity = 0u;
+    in_deg[dst]++;
+  }
+
+  uint32_t ops_cnt = 0u, layers_cnt = 0u, deps_cnt = 0u;
+  for (uint32_t i = 0u; i < n; ++i) {
+    active[i] = 1u;
+    known_val[i] = -1;
+    out_dec[i] = 2u;
+    act_list[i] = i;
+  }
+  uint32_t act_cnt = n;
+
+  while (act_cnt > 0u) {
+    uint32_t m_start = act_cnt;
+
+    uint32_t src_cnt = 0u;
+    for (uint32_t i = 0u; i < act_cnt; ++i) {
+      uint32_t v = act_list[i];
+      if (in_deg[v] == 0u) buf_a[src_cnt++] = v;
+    }
+    uint32_t kill_cnt = 0u;
+    for (uint32_t i = 0u; i < src_cnt; ++i) {
+      uint32_t v = buf_a[i];
+      uint8_t val_v = (known_val[v] >= 0) ? (uint8_t)known_val[v] : 1u;
+      out_dec[v] = val_v;
+      active[v] = 0u;
+      for (uint32_t e = 0u; e < out_deg[v]; ++e) {
+        uint32_t w = out_pool[out_off[v] + e].to;
+        uint8_t  p = out_pool[out_off[v] + e].parity;
+        zcvid_sxii_z2edge_t *iw = &in_pool[in_off[w]];
+        for (uint32_t j = 0u; j < in_deg[w]; ++j) {
+          if (iw[j].to == v) {
+            iw[j] = iw[in_deg[w] - 1u];
+            in_deg[w]--;
+            break;
+          }
+        }
+        if ((uint8_t)(val_v ^ p) == 1u) buf_b[kill_cnt++] = w;
+      }
+      out_deg[v] = 0u;
+    }
+    for (uint32_t i = 0u; i < kill_cnt; ++i) {
+      uint32_t w = buf_b[i];
+      if (!active[w]) continue;
+      known_val[w] = 0;
+      zcvid_sxii_z2edge_t *iw = &in_pool[in_off[w]];
+      for (uint32_t j = 0u; j < in_deg[w]; ++j) {
+        uint32_t u = iw[j].to;
+        zcvid_sxii_z2edge_t *ou = &out_pool[out_off[u]];
+        for (uint32_t k = 0u; k < out_deg[u]; ++k) {
+          if (ou[k].to == w) {
+            ou[k] = ou[out_deg[u] - 1u];
+            out_deg[u]--;
+            break;
+          }
+        }
+      }
+      in_deg[w] = 0u;
+    }
+
+    uint32_t sink_layer_begin = ops_cnt;
+    uint32_t sink_cnt = 0u;
+    for (uint32_t i = 0u; i < act_cnt; ++i) {
+      uint32_t v = act_list[i];
+      if (active[v] && out_deg[v] == 0u) buf_a[sink_cnt++] = v;
+    }
+    for (uint32_t i = 0u; i < sink_cnt; ++i) {
+      uint32_t v = buf_a[i];
+      active[v] = 0u;
+      if (known_val[v] >= 0) {
+        out_dec[v] = (uint8_t)known_val[v];
+      } else if (in_deg[v] == 0u) {
+        out_dec[v] = 1u;
+      } else {
+        uint32_t d_start = deps_cnt;
+        zcvid_sxii_z2edge_t *iv = &in_pool[in_off[v]];
+        for (uint32_t j = 0u; j < in_deg[v]; ++j) {
+          sink_deps[deps_cnt++] = iv[j];
+        }
+        ops[ops_cnt].is_chain = 0u;
+        ops[ops_cnt].node = v;
+        ops[ops_cnt].arg1 = d_start;
+        ops[ops_cnt].arg2 = in_deg[v];
+        ops_cnt++;
+      }
+      zcvid_sxii_z2edge_t *iv = &in_pool[in_off[v]];
+      for (uint32_t j = 0u; j < in_deg[v]; ++j) {
+        uint32_t u = iv[j].to;
+        zcvid_sxii_z2edge_t *ou = &out_pool[out_off[u]];
+        for (uint32_t k = 0u; k < out_deg[u]; ++k) {
+          if (ou[k].to == v) {
+            ou[k] = ou[out_deg[u] - 1u];
+            out_deg[u]--;
+            break;
+          }
+        }
+      }
+      in_deg[v] = 0u;
+    }
+    if (ops_cnt > sink_layer_begin) {
+      layer_start[layers_cnt++] = sink_layer_begin;
+    }
+
+    uint32_t c_cnt = 0u;
+    for (uint32_t i = 0u; i < act_cnt; ++i) {
+      uint32_t v = act_list[i];
+      if (active[v] && known_val[v] < 0 && in_deg[v] == 1u && out_deg[v] == 1u) {
+        is_chain[v] = 1u;
+        vis_chain[v] = 0u;
+        buf_a[c_cnt++] = v;
+      } else {
+        is_chain[v] = 0u;
+      }
+    }
+    uint32_t comp_cnt = 0u;
+    for (uint32_t i = 0u; i < c_cnt; ++i) {
+      uint32_t v = buf_a[i];
+      if (vis_chain[v]) continue;
+      uint32_t head = v;
+      while (1) {
+        uint32_t u = in_pool[in_off[head]].to;
+        if (is_chain[u] && !vis_chain[u]) head = u;
+        else break;
+      }
+      uint32_t cur = head, idx = 0u;
+      while (is_chain[cur] && !vis_chain[cur]) {
+        vis_chain[cur] = 1u;
+        if ((idx & 1u) == 0u) buf_b[comp_cnt++] = cur;
+        cur = out_pool[out_off[cur]].to;
+        idx++;
+      }
+    }
+
+    uint32_t chain_layer_begin = ops_cnt;
+    for (uint32_t i = 0u; i < comp_cnt; ++i) {
+      uint32_t x = buf_b[i];
+      uint32_t a = in_pool[in_off[x]].to;
+      uint8_t  p1 = in_pool[in_off[x]].parity;
+      uint32_t b = out_pool[out_off[x]].to;
+      uint8_t  p2 = out_pool[out_off[x]].parity;
+      uint8_t  p_new = (uint8_t)(p1 ^ p2 ^ 1u);
+
+      ops[ops_cnt].is_chain = 1u;
+      ops[ops_cnt].node = x;
+      ops[ops_cnt].arg1 = a;
+      ops[ops_cnt].arg2 = (uint32_t)p1;
+      ops_cnt++;
+
+      zcvid_sxii_z2edge_t *oa = &out_pool[out_off[a]];
+      for (uint32_t k = 0u; k < out_deg[a]; ++k) {
+        if (oa[k].to == x) {
+          oa[k].to = b;
+          oa[k].parity = p_new;
+          break;
+        }
+      }
+      zcvid_sxii_z2edge_t *ib = &in_pool[in_off[b]];
+      for (uint32_t k = 0u; k < in_deg[b]; ++k) {
+        if (ib[k].to == x) {
+          ib[k].to = a;
+          ib[k].parity = p_new;
+          break;
+        }
+      }
+      in_deg[x] = 0u;
+      out_deg[x] = 0u;
+      active[x] = 0u;
+    }
+    if (ops_cnt > chain_layer_begin) {
+      layer_start[layers_cnt++] = chain_layer_begin;
+    }
+    for (uint32_t i = 0u; i < c_cnt; ++i) is_chain[buf_a[i]] = 0u;
+
+    uint32_t next_act = 0u;
+    for (uint32_t i = 0u; i < act_cnt; ++i) {
+      uint32_t v = act_list[i];
+      if (active[v]) act_list[next_act++] = v;
+    }
+    act_cnt = next_act;
+    st.rounds++;
+
+    double ratio = (double)act_cnt / (double)m_start;
+    if (ratio > st.max_shrink_ratio) st.max_shrink_ratio = ratio;
+    if (3u * act_cnt > 2u * m_start) st.shrink_bound_ok = false;
+  }
+
+  layer_start[layers_cnt] = ops_cnt;
+  st.unwind_layers = layers_cnt;
+  for (uint32_t L = layers_cnt; L > 0u; --L) {
+    uint32_t beg = layer_start[L - 1u];
+    uint32_t end = layer_start[L];
+    for (uint32_t i = beg; i < end; ++i) {
+      if (ops[i].is_chain) {
+        out_dec[ops[i].node] = (uint8_t)(1u ^ out_dec[ops[i].arg1] ^ (uint8_t)ops[i].arg2);
+      } else {
+        uint8_t killed = 0u;
+        for (uint32_t j = 0u; j < ops[i].arg2; ++j) {
+          zcvid_sxii_z2edge_t dep = sink_deps[ops[i].arg1 + j];
+          if ((uint8_t)(out_dec[dep.to] ^ dep.parity) == 1u) {
+            killed = 1u;
+            break;
+          }
+        }
+        out_dec[ops[i].node] = killed ? 0u : 1u;
+      }
+    }
+  }
+  return st;
+}
+
+static inline zcvid_sxii_treesurg_stats_t zcvid_sxii_treesurg_z2_mis_scratch(
+    uint32_t n,
+    const uint32_t *edge_u,
+    const uint32_t *edge_v,
+    uint32_t num_edges,
+    const uint32_t *rank,
+    uint8_t *out_dec,
+    uint8_t *scratch,
+    size_t scratch_bytes) {
+  zcvid_sxii_treesurg_stats_t st;
+  memset(&st, 0, sizeof(st));
+  st.shrink_bound_ok = true;
+  if (n == 0u || !rank || !out_dec) return st;
+  if (num_edges > 0u && (!edge_u || !edge_v)) return st;
+  for (uint32_t e = 0u; e < num_edges; ++e) {
+    if (edge_u[e] >= n || edge_v[e] >= n) {
+      st.shrink_bound_ok = false;
+      return st;
+    }
+  }
+  if (!scratch || scratch_bytes < zcvid_sxii_treesurg_scratch_bytes(n, num_edges)) {
+    st.shrink_bound_ok = false;
+    return st;
+  }
+
+  uintptr_t raw_addr = (uintptr_t)scratch;
+  uintptr_t aligned_addr = (raw_addr + 63u) & ~(uintptr_t)63u;
+  uint8_t *base = (uint8_t *)aligned_addr;
+
+  if (n <= (uint32_t)ZC_SPEC_MAX_CAP && num_edges < n) {
+    bool is_forest = true;
+    for (uint32_t e = 0u; e < num_edges; ++e) {
+      if (edge_u[e] == edge_v[e] || rank[edge_u[e]] == rank[edge_v[e]]) {
+        is_forest = false;
+        break;
+      }
+    }
+
+    if (is_forest) {
+      size_t adj_cnt = (num_edges > 0u) ? (2u * (size_t)num_edges) : 1u;
+      size_t off_pos = 0u;
+      uint32_t *deg           = (uint32_t *)(void *)(base + off_pos); off_pos += zc_hw_align64((size_t)n * sizeof(uint32_t));
+      uint32_t *off           = (uint32_t *)(void *)(base + off_pos); off_pos += zc_hw_align64(((size_t)n + 1u) * sizeof(uint32_t));
+      uint32_t *adj           = (uint32_t *)(void *)(base + off_pos); off_pos += zc_hw_align64(adj_cnt * sizeof(uint32_t));
+      uint32_t *comp_q        = (uint32_t *)(void *)(base + off_pos); off_pos += zc_hw_align64((size_t)n * sizeof(uint32_t));
+      uint32_t *orig_to_local = (uint32_t *)(void *)(base + off_pos); off_pos += zc_hw_align64((size_t)n * sizeof(uint32_t));
+      uint32_t *local_to_orig = (uint32_t *)(void *)(base + off_pos); off_pos += zc_hw_align64((size_t)n * sizeof(uint32_t));
+      uint16_t *parent_local  = (uint16_t *)(void *)(base + off_pos); off_pos += zc_hw_align64((size_t)n * sizeof(uint16_t));
+      uint16_t *depth_local   = (uint16_t *)(void *)(base + off_pos); off_pos += zc_hw_align64((size_t)n * sizeof(uint16_t));
+      uint32_t *rank_local    = (uint32_t *)(void *)(base + off_pos); off_pos += zc_hw_align64((size_t)n * sizeof(uint32_t));
+      uint8_t  *out_local     = base + off_pos; off_pos += zc_hw_align64((size_t)n);
+      uint8_t  *visited       = base + off_pos; off_pos += zc_hw_align64((size_t)n);
+      uint8_t  *spec_arena    = base + off_pos; off_pos += zc_spec_arena_bytes_for_cap((uint16_t)n);
+      uint8_t  *ts_scratch    = base + off_pos;
+
+      memset(deg, 0, (size_t)n * sizeof(uint32_t));
+      for (uint32_t e = 0u; e < num_edges; ++e) {
+        deg[edge_u[e]]++;
+        deg[edge_v[e]]++;
+      }
+      off[0] = 0u;
+      for (uint32_t i = 0u; i < n; ++i) {
+        off[i + 1u] = off[i] + deg[i];
+        deg[i] = 0u;
+      }
+      for (uint32_t e = 0u; e < num_edges; ++e) {
+        uint32_t u = edge_u[e], v = edge_v[e];
+        adj[off[u] + deg[u]++] = v;
+        adj[off[v] + deg[v]++] = u;
+      }
+
+      /* Pass 1: Verify every connected component is acyclic simple tree */
+      memset(visited, 0, (size_t)n);
+      for (uint32_t s = 0u; s < n; ++s) {
+        if (visited[s]) continue;
+        uint32_t qh = 0u, qt = 0u;
+        uint64_t deg_sum = 0ULL;
+        visited[s] = 1u;
+        comp_q[qt++] = s;
+        while (qh < qt) {
+          uint32_t u = comp_q[qh++];
+          deg_sum += (uint64_t)deg[u];
+          for (uint32_t e = off[u]; e < off[u + 1u]; ++e) {
+            uint32_t w = adj[e];
+            if (!visited[w]) {
+              visited[w] = 1u;
+              comp_q[qt++] = w;
+            }
+          }
+        }
+        if (deg_sum != 2ULL * (uint64_t)(qt - 1u)) {
+          is_forest = false;
+          break;
+        }
+      }
+
+      if (is_forest) {
+        memset(visited, 0, (size_t)n);
+        for (uint32_t s = 0u; s < n; ++s) {
+          if (visited[s]) continue;
+          uint32_t qh = 0u, qt = 0u;
+          visited[s] = 1u;
+          comp_q[qt++] = s;
+          uint32_t root = s;
+          while (qh < qt) {
+            uint32_t u = comp_q[qh++];
+            if (rank[u] < rank[root] || (rank[u] == rank[root] && u < root)) {
+              root = u;
+            }
+            for (uint32_t e = off[u]; e < off[u + 1u]; ++e) {
+              uint32_t w = adj[e];
+              if (!visited[w]) {
+                visited[w] = 1u;
+                comp_q[qt++] = w;
+              }
+            }
+          }
+          uint32_t n_c = qt;
+          if (n_c == 1u) {
+            out_dec[s] = 1u;
+            continue;
+          }
+
+          /* BFS re-root at 0 with parent_local < lv */
+          qh = 0u;
+          qt = 0u;
+          visited[root] = 2u;
+          orig_to_local[root] = 0u;
+          local_to_orig[0] = root;
+          parent_local[0] = 0u;
+          depth_local[0] = 0u;
+          qt = 1u;
+          while (qh < qt) {
+            uint32_t lv = qh++;
+            uint32_t u = local_to_orig[lv];
+            for (uint32_t e = off[u]; e < off[u + 1u]; ++e) {
+              uint32_t w = adj[e];
+              if (visited[w] != 2u) {
+                visited[w] = 2u;
+                uint32_t clv = qt++;
+                orig_to_local[w] = clv;
+                local_to_orig[clv] = w;
+                parent_local[clv] = (uint16_t)lv;
+                depth_local[clv] = (uint16_t)(depth_local[lv] + 1u);
+              }
+            }
+          }
+
+          bool monotone = true;
+          uint16_t max_d = 0u;
+          for (uint32_t lv = 1u; lv < n_c; ++lv) {
+            if (depth_local[lv] > max_d) max_d = depth_local[lv];
+            if (!(rank[local_to_orig[parent_local[lv]]] < rank[local_to_orig[lv]])) {
+              monotone = false;
+            }
+          }
+
+          zc_spec_tree_t tree;
+          size_t req_arena = zc_spec_arena_bytes_for_cap((uint16_t)n_c);
+          zc_spec_tree_init(&tree, spec_arena, req_arena, req_arena, 0u,
+                            ZC_SPEC_DEDUP_TRIE, 0u, 0ULL);
+          for (uint32_t lv = 1u; lv < n_c; ++lv) {
+            zc_spec_node_t nd;
+            memset(&nd, 0, sizeof(nd));
+            nd.parent = parent_local[lv];
+            nd.depth = depth_local[lv];
+            nd.ref_count = 1u;
+            nd.flags = (uint16_t)(ZC_SPEC_FLAG_ACCEPT | ZC_SPEC_FLAG_ALIVE);
+            zc_spec_store_node(&tree, (uint16_t)lv, &nd);
+          }
+          tree.node_count = (uint16_t)n_c;
+          tree.max_depth_seen = max_d;
+
+          if (monotone) {
+            zc_spec_contract_res_t cres = zc_spec_contract_branchless(
+                &tree, ZC_SPEC_CONTRACT_Z2_PARITY, 1u, out_local);
+            if (cres.rounds > st.rounds) st.rounds = cres.rounds;
+            if (cres.rounds > 0u && st.max_shrink_ratio < 0.5) {
+              st.max_shrink_ratio = 0.5;
+            }
+          } else {
+            for (uint32_t lv = 0u; lv < n_c; ++lv) {
+              rank_local[lv] = rank[local_to_orig[lv]];
+            }
+            size_t ts_req = zc_spec_treesurg_scratch_bytes((uint16_t)n_c);
+            zc_spec_treesurg_res_t tres = zc_spec_treesurg_arbitrary_rank(
+                &tree, rank_local, out_local, ts_scratch, ts_req);
+            if (tres.rounds > st.rounds) st.rounds = tres.rounds;
+            if (tres.unwind_layers > st.unwind_layers) st.unwind_layers = tres.unwind_layers;
+            if (tres.max_shrink_ratio > st.max_shrink_ratio) {
+              st.max_shrink_ratio = tres.max_shrink_ratio;
+            }
+            if (!tres.shrink_bound_ok) st.shrink_bound_ok = false;
+          }
+
+          for (uint32_t lv = 0u; lv < n_c; ++lv) {
+            out_dec[local_to_orig[lv]] = out_local[lv];
+          }
+        }
+        if (st.rounds == 0u && n > 0u) st.rounds = 1u;
+        return st;
+      }
+    }
+  }
+
+  return zc_hw_treesurg_general_scratch(n, edge_u, edge_v, num_edges, rank, out_dec, base);
+}
 
 static inline zcvid_sxii_treesurg_stats_t zcvid_sxii_treesurg_z2_mis(
     uint32_t n,

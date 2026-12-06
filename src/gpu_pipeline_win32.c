@@ -1,8 +1,12 @@
 #define COBJMACROS
 #define CINTERFACE
 #define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 
 #include <windows.h>
+#include <shellapi.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
 #ifdef ZC_HAVE_PYROWAVE
@@ -29,6 +33,7 @@
 #include "gpu_pipeline_win32.h"
 #include "zc_hud_overlay.h"
 #include "zc_hahn_weil_rc.h"
+#include "zc_pkt_zcv_validator.h"
 #include "protocol_zcvid.h"
 #include "zcvid_entropy.h"
 #ifdef ZC_HAVE_NVENC
@@ -68,6 +73,7 @@ DEFINE_GUID(ZC_MF_MT_AVG_BITRATE, 0x20332624, 0xfb0d, 0x4d9e, 0xbd, 0x0d, 0xcb, 
 DEFINE_GUID(ZC_MF_MT_INTERLACE_MODE, 0xe2724bb8, 0xe676, 0x4806, 0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4f, 0xdc);
 DEFINE_GUID(ZC_MFMediaType_Video, 0x73646976, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
 DEFINE_GUID(ZC_MFVideoFormat_H264, 0x34363248, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
+DEFINE_GUID(ZC_MFVideoFormat_HEVC, 0x43564548, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
 DEFINE_GUID(ZC_MFVideoFormat_NV12, 0x3231564E, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
 DEFINE_GUID(ZC_CLSID_MSH264DecoderMFT, 0x62CE7E72, 0x4C71, 0x4d20, 0xB1, 0x5D, 0x45, 0x28, 0x31, 0xA8, 0x7D, 0x9D);
 DEFINE_GUID(ZC_CODECAPI_AVLowLatencyMode, 0x9c27891a, 0xed7a, 0x40e1, 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee);
@@ -208,6 +214,7 @@ struct gpu_pipeline_s {
 
   HWND hwnd;
   bool show_window;
+  bool pending_show_window;
   bool window_closed;
   uint32_t win_w;
   uint32_t win_h;
@@ -221,6 +228,10 @@ struct gpu_pipeline_s {
   void *input_ud;
   gpu_hotkey_cb_t hotkey_cb;
   void *hotkey_ud;
+  zc_key_tracker_t key_tracker;
+  zc_input_ring_t input_ring;
+  bool lctrl_is_altgr;
+  LONG lctrl_msg_time;
   bool hud_visible;
   bool hud_ready;
   bool hud_dirty;
@@ -515,12 +526,175 @@ struct gpu_pipeline_s {
   ID3D11ComputeShader *pyro_cs_yuv2rgba;
   bool pyro_dec_use_copy;
 #endif
+
+  /* Parsec / Moonlight parity state */
+  bool use_hevc;
+  zc_scale_mode_t scale_mode;
+  zc_vsync_mode_t vsync_mode;
+  bool full_range;
+  float mouse_sens;
+  float rel_acc_x;
+  float rel_acc_y;
+  bool natural_scroll;
+  bool swap_meta_ctrl;
+  bool unicode_ime;
+  uint16_t high_surrogate;
+  bool immersive_enabled;
+  bool separate_cursor;
+  bool cursor_pkt_dirty;
+  uint32_t cursor_pkt_seq;
+  uint32_t cursor_shape_hash;
+  uint32_t cursor_last_sent_hash;
+  bool remote_cursor_valid;
+  zc_cursor_pkt_t remote_cursor;
+  ID3D11Texture2D *remote_cursor_tex;
+  ID3D11ShaderResourceView *remote_cursor_srv;
+  uint32_t remote_cursor_tex_hash;
+  uint32_t remote_cursor_pixels[32U * 32U];
+  uint64_t last_present_us;
+  gpu_file_drop_cb_t file_drop_cb;
+  void *file_drop_ud;
+  HMODULE shell32_dll;
 };
 
 static uint32_t g_display_idx = 0U;
 
 void gpu_pipeline_set_display_index(uint32_t display_idx) {
   g_display_idx = display_idx;
+}
+
+static HHOOK g_ll_kbd_hook = NULL;
+static gpu_pipeline_t *g_ll_kbd_pipe = NULL;
+static bool g_ll_atexit_reg = false;
+
+static void win_unhook_ll_kbd(void) {
+  if (g_ll_kbd_hook) {
+    UnhookWindowsHookEx(g_ll_kbd_hook);
+    g_ll_kbd_hook = NULL;
+  }
+  g_ll_kbd_pipe = NULL;
+}
+
+static void win_init_defaults(gpu_pipeline_t *p) {
+  if (!p) return;
+  p->mouse_sens = 1.0f;
+  p->unicode_ime = true;
+  p->scale_mode = ZC_SCALE_FIT;
+  p->vsync_mode = ZC_VSYNC_OFF;
+}
+
+static void win_push_input(gpu_pipeline_t *p, const zc_input_event_t *ev);
+
+static LRESULT CALLBACK zc_ll_kbd_proc(int code, WPARAM wp, LPARAM lp) {
+  if (code == HC_ACTION && g_ll_kbd_pipe && g_ll_kbd_pipe->immersive_enabled &&
+      g_ll_kbd_pipe->hwnd && GetForegroundWindow() == g_ll_kbd_pipe->hwnd) {
+    const KBDLLHOOKSTRUCT *ks = (const KBDLLHOOKSTRUCT *)lp;
+    if (ks && ks->dwExtraInfo != (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG) {
+      bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+      bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+      bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+      bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+      /* Never block Ctrl+Alt+Del or emergency Ctrl+Alt+Shift+* hotkeys. */
+      if (!(ctrl && alt && shift) && !(ctrl && alt && ks->vkCode == VK_DELETE)) {
+        bool alt_down = (ks->flags & LLKHF_ALTDOWN) != 0 || alt;
+        bool intercept = (ks->vkCode == VK_LWIN || ks->vkCode == VK_RWIN ||
+                          (alt_down && (ks->vkCode == VK_TAB || ks->vkCode == VK_ESCAPE ||
+                                        ks->vkCode == VK_F4)) ||
+                          (ctrl && ks->vkCode == VK_ESCAPE));
+        if (intercept) {
+          if (g_ll_kbd_pipe->input_cb) {
+            uint16_t sc = (uint16_t)(ks->scanCode & 0xFFU);
+            bool ext = (ks->flags & LLKHF_EXTENDED) != 0;
+            if (ks->vkCode == VK_LWIN) { sc = 0x5BU; ext = true; }
+            else if (ks->vkCode == VK_RWIN) { sc = 0x5CU; ext = true; }
+            if (g_ll_kbd_pipe->swap_meta_ctrl) {
+              if (sc == 0x1DU && !ext) { sc = 0x5BU; ext = true; }
+              else if (sc == 0x5BU && ext) { sc = 0x1DU; ext = false; }
+            }
+            if (sc != 0U) {
+              zc_input_event_t ev;
+              if (zc_key_tracker_on_key(&g_ll_kbd_pipe->key_tracker, sc, ext, down, &ev)) {
+                g_ll_kbd_pipe->input_seq = ev.seq;
+                win_push_input(g_ll_kbd_pipe, &ev);
+              }
+            }
+          }
+          return 1;
+        }
+      }
+    }
+  }
+  return CallNextHookEx(g_ll_kbd_hook, code, wp, lp);
+}
+
+static void win_sync_ll_kbd_hook(gpu_pipeline_t *p) {
+  if (!p) return;
+  bool want = p->immersive_enabled && p->show_window && p->hwnd &&
+              GetForegroundWindow() == p->hwnd;
+  if (want) {
+    if (!g_ll_atexit_reg) {
+      atexit(win_unhook_ll_kbd);
+      g_ll_atexit_reg = true;
+    }
+    g_ll_kbd_pipe = p;
+    if (!g_ll_kbd_hook) {
+      g_ll_kbd_hook = SetWindowsHookExA(WH_KEYBOARD_LL, zc_ll_kbd_proc,
+                                        GetModuleHandleA(NULL), 0);
+    }
+  } else if (g_ll_kbd_pipe == p || !p->immersive_enabled) {
+    win_unhook_ll_kbd();
+  }
+}
+
+void gpu_pipeline_set_scale_mode(gpu_pipeline_t *pipe, zc_scale_mode_t mode) {
+  if (!pipe) return;
+  pipe->scale_mode = mode;
+  pipe->swapchain_dirty = true;
+}
+
+void gpu_pipeline_set_vsync_mode(gpu_pipeline_t *pipe, zc_vsync_mode_t mode) {
+  if (!pipe) return;
+  pipe->vsync_mode = mode;
+}
+
+void gpu_pipeline_set_full_range(gpu_pipeline_t *pipe, bool full_range) {
+  if (!pipe) return;
+  pipe->full_range = full_range;
+}
+
+void gpu_pipeline_set_input_tuning(gpu_pipeline_t *pipe, float mouse_sens,
+                                   bool natural_scroll, bool swap_meta_ctrl,
+                                   bool unicode_ime) {
+  if (!pipe) return;
+  if (mouse_sens > 0.05f && mouse_sens <= 10.0f) {
+    pipe->mouse_sens = mouse_sens;
+  }
+  pipe->natural_scroll = natural_scroll;
+  pipe->swap_meta_ctrl = swap_meta_ctrl;
+  pipe->unicode_ime = unicode_ime;
+}
+
+void gpu_pipeline_set_immersive(gpu_pipeline_t *pipe, bool enable) {
+  if (!pipe) return;
+  pipe->immersive_enabled = enable;
+  win_sync_ll_kbd_hook(pipe);
+}
+
+bool gpu_pipeline_get_immersive(const gpu_pipeline_t *pipe) {
+  return pipe ? pipe->immersive_enabled : false;
+}
+
+void gpu_pipeline_set_separate_cursor(gpu_pipeline_t *pipe, bool enable) {
+  if (!pipe) return;
+  pipe->separate_cursor = enable;
+  pipe->cursor_pkt_dirty = enable;
+}
+
+void gpu_pipeline_set_file_drop_callback(gpu_pipeline_t *pipe, gpu_file_drop_cb_t cb,
+                                         void *userdata) {
+  if (!pipe) return;
+  pipe->file_drop_cb = cb;
+  pipe->file_drop_ud = userdata;
 }
 
 static void win_set_mouse_lock(gpu_pipeline_t *p, bool lock) {
@@ -550,6 +724,61 @@ static void win_set_mouse_lock(gpu_pipeline_t *p, bool lock) {
     p->mouse_locked = false;
     SetWindowTextA(p->hwnd, "zcrudp + D3D11 Zero-Copy Video Pipeline");
   }
+}
+
+static void win_drain_input_ring(gpu_pipeline_t *p) {
+  if (!p) return;
+  zc_input_event_t ev;
+  while (zc_input_ring_pop(&p->input_ring, &ev)) {
+    if (p->input_cb) {
+      p->input_cb(&ev, p->input_ud);
+    }
+  }
+}
+
+static void win_push_input(gpu_pipeline_t *p, const zc_input_event_t *ev) {
+  if (!p || !ev || !p->input_cb) return;
+  if (!zc_input_ring_push(&p->input_ring, ev)) {
+    win_drain_input_ring(p);
+    (void)zc_input_ring_push(&p->input_ring, ev);
+  }
+}
+
+static void win_enable_drop_files(gpu_pipeline_t *p) {
+  if (!p || !p->hwnd || !p->show_window) return;
+  if (!p->shell32_dll) p->shell32_dll = LoadLibraryA("shell32.dll");
+  if (p->shell32_dll) {
+    typedef VOID (WINAPI *PFN_DragAcceptFiles)(HWND, BOOL);
+    PFN_DragAcceptFiles pfn = (PFN_DragAcceptFiles)GetProcAddress(p->shell32_dll, "DragAcceptFiles");
+    if (pfn) pfn(p->hwnd, TRUE);
+  }
+}
+
+static void win_finish_show_window(gpu_pipeline_t *p) {
+  if (!p || !p->pending_show_window || !p->hwnd) return;
+  win_enable_drop_files(p);
+  ShowWindow(p->hwnd, SW_SHOW);
+  UpdateWindow(p->hwnd);
+  p->pending_show_window = false;
+  win_sync_ll_kbd_hook(p);
+}
+
+uint32_t gpu_pipeline_get_mod_mask(const gpu_pipeline_t *pipe) {
+  if (!pipe) return 0U;
+  return zc_key_tracker_mod_mask(&pipe->key_tracker);
+}
+
+void gpu_pipeline_flush_release_all(gpu_pipeline_t *pipe) {
+  if (!pipe) return;
+  zc_input_event_t rel_evs[520];
+  size_t n = zc_key_tracker_release_all(&pipe->key_tracker, rel_evs,
+                                        sizeof(rel_evs) / sizeof(rel_evs[0]));
+  pipe->lctrl_is_altgr = false;
+  pipe->lctrl_msg_time = 0;
+  for (size_t i = 0U; i < n; ++i) {
+    win_push_input(pipe, &rel_evs[i]);
+  }
+  win_drain_input_ring(pipe);
 }
 
 void gpu_pipeline_set_input_callback(gpu_pipeline_t *pipe, gpu_input_cb_t cb, void *userdata) {
@@ -624,13 +853,49 @@ void gpu_pipeline_set_hud_stats(gpu_pipeline_t *pipe, const gpu_hud_stats_t *sta
   pipe->hud_dirty = true;
 }
 
-static void win_compute_fit_rect(uint32_t src_w, uint32_t src_h,
-                                 uint32_t dst_w, uint32_t dst_h, RECT *out) {
+static void win_compute_scale_rect(uint32_t src_w, uint32_t src_h,
+                                   uint32_t dst_w, uint32_t dst_h,
+                                   zc_scale_mode_t mode, RECT *out) {
   if (dst_w == 0U) dst_w = 1U;
   if (dst_h == 0U) dst_h = 1U;
   if (src_w == 0U) src_w = dst_w;
   if (src_h == 0U) src_h = dst_h;
   RECT dr = {0, 0, (LONG)dst_w, (LONG)dst_h};
+  if (mode == ZC_SCALE_STRETCH) {
+    *out = dr;
+    return;
+  }
+  if (mode == ZC_SCALE_INTEGER) {
+    uint32_t kx = dst_w / src_w;
+    uint32_t ky = dst_h / src_h;
+    uint32_t k = (kx < ky) ? kx : ky;
+    if (k >= 1U) {
+      uint32_t iw = src_w * k;
+      uint32_t ih = src_h * k;
+      dr.left = (LONG)((dst_w - iw) / 2U);
+      dr.top = (LONG)((dst_h - ih) / 2U);
+      dr.right = dr.left + (LONG)iw;
+      dr.bottom = dr.top + (LONG)ih;
+      *out = dr;
+      return;
+    }
+    /* Fall through to aspect fit when window is smaller than 1x source. */
+  }
+  if (mode == ZC_SCALE_FILL) {
+    uint64_t fill_w = ((uint64_t)dst_h * src_w) / src_h;
+    if (fill_w >= dst_w) {
+      LONG off = (LONG)((fill_w - dst_w) / 2ULL);
+      dr.left = -off;
+      dr.right = dr.left + (LONG)fill_w;
+    } else {
+      uint64_t fill_h = ((uint64_t)dst_w * src_h) / src_w;
+      LONG off = (LONG)((fill_h - dst_h) / 2ULL);
+      dr.top = -off;
+      dr.bottom = dr.top + (LONG)fill_h;
+    }
+    *out = dr;
+    return;
+  }
   uint64_t fit_w = ((uint64_t)dst_h * src_w) / src_h;
   if (fit_w <= dst_w) {
     dr.left = (LONG)((dst_w - (uint32_t)fit_w) / 2U);
@@ -647,14 +912,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   gpu_pipeline_t *p = (gpu_pipeline_t *)(LONG_PTR)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
   if (msg == WM_DESTROY || msg == WM_CLOSE) {
     if (p) {
+      if (g_ll_kbd_pipe == p) win_unhook_ll_kbd();
       if (p->mouse_locked) win_set_mouse_lock(p, false);
+      gpu_pipeline_flush_release_all(p);
       p->window_closed = true;
     }
     PostQuitMessage(0);
     return 0;
   }
   if (msg == WM_KILLFOCUS) {
-    if (p && p->mouse_locked) win_set_mouse_lock(p, false);
+    if (p) {
+      if (g_ll_kbd_pipe == p) win_unhook_ll_kbd();
+      if (p->mouse_locked) win_set_mouse_lock(p, false);
+      gpu_pipeline_flush_release_all(p);
+    }
     return 0;
   }
   if (!p) {
@@ -662,6 +933,27 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   }
 
   switch (msg) {
+    case WM_SETFOCUS: {
+      win_sync_ll_kbd_hook(p);
+      break;
+    }
+    case WM_ACTIVATE: {
+      if (LOWORD(wp) == WA_INACTIVE) {
+        if (g_ll_kbd_pipe == p) win_unhook_ll_kbd();
+        if (p->mouse_locked) win_set_mouse_lock(p, false);
+        gpu_pipeline_flush_release_all(p);
+      } else {
+        win_sync_ll_kbd_hook(p);
+      }
+      break;
+    }
+    case WM_CAPTURECHANGED: {
+      if ((HWND)lp != hwnd) {
+        if (p->mouse_locked) win_set_mouse_lock(p, false);
+        gpu_pipeline_flush_release_all(p);
+      }
+      break;
+    }
     case WM_SIZE: {
       if (wp != SIZE_MINIMIZED) {
         uint32_t nw = (uint32_t)LOWORD(lp);
@@ -679,15 +971,63 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYUP:
     case WM_SYSKEYDOWN:
     case WM_SYSKEYUP: {
+      if ((ULONG_PTR)GetMessageExtraInfo() == (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG) {
+        break;
+      }
+      if (wp == VK_PROCESSKEY) {
+        break;
+      }
       bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
-      bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-      bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-      bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+      uint16_t sc = (uint16_t)((lp >> 16) & 0xFFL);
+      bool ext = (((lp >> 24) & 1L) != 0L);
+      if (wp == VK_PAUSE) {
+        sc = 0x45U;
+        ext = false;
+      }
+      if (sc == 0U) {
+        break;
+      }
+
+      /* AltGr disambiguation: LCtrl (0x1D, ext=0) + RAlt (0x38, ext=1) with identical GetMessageTime() */
+      if (sc == 0x1DU && !ext) {
+        if (down) {
+          if (!zc_kt_bit_get_(p->key_tracker.down_std, 0x1DU)) {
+            p->lctrl_msg_time = GetMessageTime();
+            p->lctrl_is_altgr = false;
+          }
+        } else {
+          p->lctrl_is_altgr = false;
+        }
+      } else if (sc == 0x38U && ext) {
+        if (down) {
+          if (zc_kt_bit_get_(p->key_tracker.down_std, 0x1DU) &&
+              GetMessageTime() == p->lctrl_msg_time) {
+            p->lctrl_is_altgr = true;
+          }
+        } else {
+          p->lctrl_is_altgr = false;
+        }
+      }
+
+      uint32_t mod_mask = zc_key_tracker_mod_mask(&p->key_tracker);
+      bool ctrl = (mod_mask & ZC_MOD_RCTRL) != 0U ||
+                  ((mod_mask & ZC_MOD_LCTRL) != 0U && !p->lctrl_is_altgr);
+      bool alt = (mod_mask & ZC_MOD_LALT) != 0U ||
+                 ((mod_mask & ZC_MOD_RALT) != 0U && !p->lctrl_is_altgr);
+      bool shift = (mod_mask & (ZC_MOD_LSHIFT | ZC_MOD_RSHIFT)) != 0U;
+      if (!p->input_cb) {
+        ctrl = ctrl || ((GetKeyState(VK_CONTROL) & 0x8000) != 0);
+        alt = alt || ((GetKeyState(VK_MENU) & 0x8000) != 0);
+        shift = shift || ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+      }
+
       if (down && (wp == VK_F11 || (ctrl && alt && shift && wp == 'F'))) {
+        gpu_pipeline_flush_release_all(p);
         gpu_pipeline_set_fullscreen(p, !p->fullscreen);
         return 0;
       }
       if (down && (wp == VK_F9 || (ctrl && alt && shift && wp == 'O'))) {
+        gpu_pipeline_flush_release_all(p);
         p->hud_visible = !p->hud_visible;
         p->hud_dirty = true;
         if (p->hotkey_cb) {
@@ -696,53 +1036,184 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       if (down && ctrl && alt && shift && wp == 'R') {
+        gpu_pipeline_flush_release_all(p);
         if (p->hotkey_cb) p->hotkey_cb(ZC_HOTKEY_REQUEST_RESYNC, 0U, p->hotkey_ud);
         return 0;
       }
       if (down && ctrl && alt && shift && wp == 'A') {
+        gpu_pipeline_flush_release_all(p);
         if (p->hotkey_cb) p->hotkey_cb(ZC_HOTKEY_TOGGLE_MUTE, 0U, p->hotkey_ud);
         return 0;
       }
       if (down && ctrl && alt && shift && wp >= '1' && wp <= '4') {
+        gpu_pipeline_flush_release_all(p);
         if (p->hotkey_cb) p->hotkey_cb(ZC_HOTKEY_SWITCH_DISPLAY, (uint32_t)(wp - '1'), p->hotkey_ud);
         return 0;
       }
       if (down && ctrl && alt && shift && wp == 'Q') {
+        gpu_pipeline_flush_release_all(p);
         if (p->mouse_locked) win_set_mouse_lock(p, false);
         p->window_closed = true;
         PostQuitMessage(0);
         return 0;
       }
+      if (down && ctrl && alt && shift && wp == 'I') {
+        gpu_pipeline_flush_release_all(p);
+        gpu_pipeline_set_immersive(p, !p->immersive_enabled);
+        if (p->hotkey_cb) {
+          p->hotkey_cb(ZC_HOTKEY_TOGGLE_IMMERSIVE, p->immersive_enabled ? 1U : 0U, p->hotkey_ud);
+        }
+        return 0;
+      }
+      if (down && p->input_cb && ctrl && alt && shift && wp == 'M') {
+        gpu_pipeline_flush_release_all(p);
+        p->mouse_relative = !p->mouse_relative;
+        win_set_mouse_lock(p, p->mouse_relative);
+        return 0;
+      }
       if (!p->input_cb) {
+        zc_input_event_t ev;
+        (void)zc_key_tracker_on_key(&p->key_tracker, sc, ext, down, &ev);
         if (down && wp == VK_ESCAPE) {
+          gpu_pipeline_flush_release_all(p);
           p->window_closed = true;
           PostQuitMessage(0);
           return 0;
         }
         break;
       }
-      if (down && ctrl && alt && shift && wp == 'M') {
-        p->mouse_relative = !p->mouse_relative;
-        win_set_mouse_lock(p, p->mouse_relative);
-        return 0;
+      if (p->swap_meta_ctrl) {
+        if (sc == 0x1DU && !ext) {
+          sc = 0x5BU;
+          ext = true;
+        } else if (sc == 0x5BU && ext) {
+          sc = 0x1DU;
+          ext = false;
+        }
       }
       zc_input_event_t ev;
-      memset(&ev, 0, sizeof(ev));
-      ev.kind = ZC_INPUT_KEY;
-      ev.flags = (uint8_t)(down ? ZC_INPUT_FLAG_DOWN : 0U);
-      if (((lp >> 24) & 1L) != 0L) ev.flags |= ZC_INPUT_FLAG_EXTENDED;
-      ev.code = (uint16_t)((lp >> 16) & 0xFFL);
-      ev.seq = ++p->input_seq;
-      if (ev.code != 0U) p->input_cb(&ev, p->input_ud);
+      if (zc_key_tracker_on_key(&p->key_tracker, sc, ext, down, &ev)) {
+        p->input_seq = ev.seq;
+        win_push_input(p, &ev);
+      }
       if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) return 0;
       break;
     }
+    case WM_CHAR:
+    case WM_UNICHAR: {
+      if (!p->input_cb || !p->unicode_ime) break;
+      if ((ULONG_PTR)GetMessageExtraInfo() == (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG) break;
+      if (msg == WM_UNICHAR && wp == UNICODE_NOCHAR) return TRUE;
+      uint32_t cp = (uint32_t)wp;
+      if (msg == WM_CHAR) {
+        uint16_t u16 = (uint16_t)(wp & 0xFFFFU);
+        if (u16 >= 0xD800U && u16 <= 0xDBFFU) {
+          p->high_surrogate = u16;
+          return 0;
+        }
+        if (u16 >= 0xDC00U && u16 <= 0xDFFFU && p->high_surrogate != 0U) {
+          cp = 0x10000U + (((uint32_t)(p->high_surrogate - 0xD800U) << 10) |
+                           (uint32_t)(u16 - 0xDC00U));
+          p->high_surrogate = 0U;
+        } else {
+          p->high_surrogate = 0U;
+          cp = (uint32_t)u16;
+        }
+      }
+      if (cp >= 0x80U && cp <= 0x10FFFFU && !(cp >= 0xD800U && cp <= 0xDFFFU)) {
+        zc_input_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = ZC_INPUT_UNICODE;
+        ev.x = (int32_t)cp;
+        ev.seq = zc_kt_next_seq_(&p->key_tracker);
+        p->input_seq = ev.seq;
+        win_push_input(p, &ev);
+        return 0;
+      }
+      break;
+    }
+    case WM_DROPFILES: {
+      if (p->file_drop_cb && p->shell32_dll) {
+        typedef UINT (WINAPI *PFN_DragQueryFileA)(HDROP, UINT, LPSTR, UINT);
+        typedef VOID (WINAPI *PFN_DragFinish)(HDROP);
+        PFN_DragQueryFileA p_dq = (PFN_DragQueryFileA)GetProcAddress(p->shell32_dll, "DragQueryFileA");
+        PFN_DragFinish p_df = (PFN_DragFinish)GetProcAddress(p->shell32_dll, "DragFinish");
+        if (p_dq && p_df) {
+          HDROP hdrop = (HDROP)wp;
+          UINT cnt = p_dq(hdrop, 0xFFFFFFFFU, NULL, 0U);
+          for (UINT fi = 0U; fi < cnt && fi < 8U; ++fi) {
+            char fpath[512];
+            UINT len = p_dq(hdrop, fi, fpath, sizeof(fpath));
+            if (len > 0U && len < sizeof(fpath)) {
+              p->file_drop_cb(fpath, p->file_drop_ud);
+            }
+          }
+          p_df(hdrop);
+          return 0;
+        }
+      }
+      break;
+    }
+    case WM_POINTERDOWN:
+    case WM_POINTERUPDATE:
+    case WM_POINTERUP: {
+      if (!p->input_cb) break;
+      typedef BOOL (WINAPI *PFN_GetPointerInfo)(UINT32, POINTER_INFO *);
+      typedef BOOL (WINAPI *PFN_GetPointerPenInfo)(UINT32, POINTER_PEN_INFO *);
+      HMODULE u32 = GetModuleHandleA("user32.dll");
+      PFN_GetPointerInfo p_gpi = u32 ? (PFN_GetPointerInfo)GetProcAddress(u32, "GetPointerInfo") : NULL;
+      PFN_GetPointerPenInfo p_gppi = u32 ? (PFN_GetPointerPenInfo)GetProcAddress(u32, "GetPointerPenInfo") : NULL;
+      UINT32 pid = (UINT32)LOWORD(wp);
+      POINTER_INFO pi = {0};
+      if (p_gpi && p_gpi(pid, &pi) && pi.pointerType == PT_PEN) {
+        POINTER_PEN_INFO ppi = {0};
+        if (!p_gppi || !p_gppi(pid, &ppi)) ppi.pointerInfo = pi;
+        POINT pt = ppi.pointerInfo.ptPixelLocation;
+        ScreenToClient(hwnd, &pt);
+        RECT rc;
+        if (GetClientRect(hwnd, &rc) && rc.right > 1 && rc.bottom > 1) {
+          RECT fit;
+          win_compute_scale_rect(p->width, p->height, (uint32_t)rc.right, (uint32_t)rc.bottom,
+                                 p->scale_mode, &fit);
+          LONG fw = (fit.right - fit.left > 1) ? (fit.right - fit.left) : rc.right;
+          LONG fh = (fit.bottom - fit.top > 1) ? (fit.bottom - fit.top) : rc.bottom;
+          int mx = pt.x - fit.left;
+          int my = pt.y - fit.top;
+          if (mx < 0) mx = 0;
+          if (my < 0) my = 0;
+          if (mx >= fw) mx = (int)fw - 1;
+          if (my >= fh) my = (int)fh - 1;
+          zc_input_event_t ev;
+          memset(&ev, 0, sizeof(ev));
+          ev.kind = ZC_INPUT_PEN;
+          ev.x = (int32_t)(((int64_t)mx * 65535) / ((fw > 1) ? (fw - 1) : 1));
+          ev.y = (int32_t)(((int64_t)my * 65535) / ((fh > 1) ? (fh - 1) : 1));
+          ev.code = (uint16_t)(ppi.pressure <= 1024U ? ppi.pressure : 1024U);
+          if (ppi.pointerInfo.pointerFlags & POINTER_FLAG_INRANGE) ev.flags |= ZC_PEN_FLAG_IN_RANGE;
+          if ((ppi.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) && msg != WM_POINTERUP) {
+            ev.flags |= ZC_PEN_FLAG_IN_CONTACT;
+          }
+          if (ppi.penFlags & PEN_FLAG_BARREL) ev.flags |= ZC_PEN_FLAG_BARREL;
+          if (ppi.penFlags & PEN_FLAG_ERASER) ev.flags |= ZC_PEN_FLAG_ERASER;
+          ev.seq = (((uint32_t)(uint16_t)(int16_t)ppi.tiltX) << 16) |
+                   (uint16_t)(int16_t)ppi.tiltY;
+          p->input_seq = ev.seq;
+          win_push_input(p, &ev);
+          return 0;
+        }
+      }
+      break;
+    }
     case WM_MOUSEMOVE: {
+      if ((ULONG_PTR)GetMessageExtraInfo() == (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG) {
+        break;
+      }
       if (p->input_cb && !p->mouse_locked) {
         RECT rc;
         if (GetClientRect(hwnd, &rc) && rc.right > 1 && rc.bottom > 1) {
           RECT fit;
-          win_compute_fit_rect(p->width, p->height, (uint32_t)rc.right, (uint32_t)rc.bottom, &fit);
+          win_compute_scale_rect(p->width, p->height, (uint32_t)rc.right, (uint32_t)rc.bottom,
+                                 p->scale_mode, &fit);
           LONG fw = (fit.right - fit.left > 1) ? (fit.right - fit.left) : rc.right;
           LONG fh = (fit.bottom - fit.top > 1) ? (fit.bottom - fit.top) : rc.bottom;
           int mx = (int)(short)(lp & 0xFFFF) - fit.left;
@@ -756,8 +1227,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           ev.kind = ZC_INPUT_MOUSE_ABS;
           ev.x = (int32_t)(((int64_t)mx * 65535) / ((fw > 1) ? (fw - 1) : 1));
           ev.y = (int32_t)(((int64_t)my * 65535) / ((fh > 1) ? (fh - 1) : 1));
-          ev.seq = ++p->input_seq;
-          p->input_cb(&ev, p->input_ud);
+          ev.seq = zc_kt_next_seq_(&p->key_tracker);
+          p->input_seq = ev.seq;
+          win_push_input(p, &ev);
         }
       }
       break;
@@ -769,15 +1241,26 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &raw, &sz,
                             sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
             raw.header.dwType == RIM_TYPEMOUSE &&
+            (ULONG)raw.data.mouse.ulExtraInformation != (ULONG)ZC_INPUT_EXTRA_INFO_TAG &&
             !(raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) &&
             (raw.data.mouse.lLastX != 0 || raw.data.mouse.lLastY != 0)) {
-          zc_input_event_t ev;
-          memset(&ev, 0, sizeof(ev));
-          ev.kind = ZC_INPUT_MOUSE_REL;
-          ev.x = (int32_t)raw.data.mouse.lLastX;
-          ev.y = (int32_t)raw.data.mouse.lLastY;
-          ev.seq = ++p->input_seq;
-          p->input_cb(&ev, p->input_ud);
+          float sens = (p->mouse_sens > 0.05f) ? p->mouse_sens : 1.0f;
+          p->rel_acc_x += (float)raw.data.mouse.lLastX * sens;
+          p->rel_acc_y += (float)raw.data.mouse.lLastY * sens;
+          int32_t ix = (int32_t)p->rel_acc_x;
+          int32_t iy = (int32_t)p->rel_acc_y;
+          p->rel_acc_x -= (float)ix;
+          p->rel_acc_y -= (float)iy;
+          if (ix != 0 || iy != 0) {
+            zc_input_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = ZC_INPUT_MOUSE_REL;
+            ev.x = ix;
+            ev.y = iy;
+            ev.seq = zc_kt_next_seq_(&p->key_tracker);
+            p->input_seq = ev.seq;
+            win_push_input(p, &ev);
+          }
         }
       }
       break;
@@ -790,6 +1273,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MBUTTONUP:
     case WM_XBUTTONDOWN:
     case WM_XBUTTONUP: {
+      if ((ULONG_PTR)GetMessageExtraInfo() == (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG) {
+        break;
+      }
       if (!p->input_cb) break;
       bool down = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
                    msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN);
@@ -803,19 +1289,21 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         btn = (HIWORD(wp) == XBUTTON1) ? ZC_MOUSE_BTN_X1 : ZC_MOUSE_BTN_X2;
       }
       zc_input_event_t ev;
-      memset(&ev, 0, sizeof(ev));
-      ev.kind = ZC_INPUT_MOUSE_BTN;
-      ev.flags = (uint8_t)(down ? ZC_INPUT_FLAG_DOWN : 0U);
-      ev.code = btn;
-      ev.seq = ++p->input_seq;
-      p->input_cb(&ev, p->input_ud);
+      if (zc_key_tracker_on_mouse_btn(&p->key_tracker, btn, down, &ev)) {
+        p->input_seq = ev.seq;
+        win_push_input(p, &ev);
+      }
       if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) return TRUE;
       return 0;
     }
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL: {
+      if ((ULONG_PTR)GetMessageExtraInfo() == (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG) {
+        break;
+      }
       if (!p->input_cb) break;
       int delta = (int)(short)HIWORD(wp);
+      if (p->natural_scroll) delta = -delta;
       zc_input_event_t ev;
       memset(&ev, 0, sizeof(ev));
       ev.kind = ZC_INPUT_MOUSE_WHEEL;
@@ -825,8 +1313,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else {
         ev.y = delta;
       }
-      ev.seq = ++p->input_seq;
-      p->input_cb(&ev, p->input_ud);
+      ev.seq = zc_kt_next_seq_(&p->key_tracker);
+      p->input_seq = ev.seq;
+      win_push_input(p, &ev);
       return 0;
     }
     default:
@@ -1022,7 +1511,8 @@ static int create_d3d11_and_swapchain(gpu_pipeline_t *p, bool show_window,
   RegisterClassA(&wc);
 
   p->show_window = show_window;
-  DWORD style = show_window ? (WS_OVERLAPPEDWINDOW | WS_VISIBLE) : WS_POPUP;
+  p->pending_show_window = show_window;
+  DWORD style = show_window ? WS_OVERLAPPEDWINDOW : WS_POPUP;
   p->hwnd = CreateWindowExA(0, wc.lpszClassName,
                             "zcrudp + D3D11 Zero-Copy Video Pipeline", style,
                             100, 100, (int)p->width / 2, (int)p->height / 2,
@@ -1115,7 +1605,7 @@ static int create_d3d11_and_swapchain(gpu_pipeline_t *p, bool show_window,
   p->win_h = p->height;
   p->vp_out_w = p->width;
   p->vp_out_h = p->height;
-  win_compute_fit_rect(p->width, p->height, p->bb_w, p->bb_h, &p->video_dst_rect);
+  win_compute_scale_rect(p->width, p->height, p->bb_w, p->bb_h, p->scale_mode, &p->video_dst_rect);
   p->hud_visible = show_window;
   if (show_window) {
     /* Non-fatal if GPU/shader driver skips overlay */
@@ -1236,11 +1726,12 @@ static int setup_direct_nvenc(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
     return -4;
   }
 
+  GUID codec_guid = p->use_hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
   NV_ENC_PRESET_CONFIG preset_cfg = {0};
   preset_cfg.version = NV_ENC_PRESET_CONFIG_VER;
   preset_cfg.presetCfg.version = NV_ENC_CONFIG_VER;
   st = p->nvenc_fn.nvEncGetEncodePresetConfigEx(
-      p->nvenc_session, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID,
+      p->nvenc_session, codec_guid, NV_ENC_PRESET_P1_GUID,
       NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset_cfg);
   if (st != NV_ENC_SUCCESS) {
     p->nvenc_fn.nvEncDestroyEncoder(p->nvenc_session);
@@ -1260,17 +1751,29 @@ static int setup_direct_nvenc(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
   p->nvenc_config.rcParams.vbvInitialDelay = p->nvenc_config.rcParams.vbvBufferSize;
   p->nvenc_config.rcParams.zeroReorderDelay = 1;
   p->nvenc_config.rcParams.lowDelayKeyFrameScale = 1;
-  p->nvenc_config.encodeCodecConfig.h264Config.idrPeriod = p->fps * 2;
-  p->nvenc_config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
-  p->nvenc_config.encodeCodecConfig.h264Config.sliceMode = 0;
-  p->nvenc_config.encodeCodecConfig.h264Config.sliceModeData = 0;
-  p->nvenc_config.encodeCodecConfig.h264Config.enableIntraRefresh = 0;
-  p->nvenc_config.encodeCodecConfig.h264Config.disableDeblockingFilterIDC = 1;
-  p->nvenc_config.encodeCodecConfig.h264Config.outputAUD = 1;
+  if (p->use_hevc) {
+    p->nvenc_config.encodeCodecConfig.hevcConfig.idrPeriod = p->fps * 2;
+    p->nvenc_config.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
+    p->nvenc_config.encodeCodecConfig.hevcConfig.sliceMode = 0;
+    p->nvenc_config.encodeCodecConfig.hevcConfig.sliceModeData = 0;
+    p->nvenc_config.encodeCodecConfig.hevcConfig.enableIntraRefresh = 0;
+    p->nvenc_config.encodeCodecConfig.hevcConfig.disableDeblockingFilterIDC = 1;
+    p->nvenc_config.encodeCodecConfig.hevcConfig.outputAUD = 1;
+    p->nvenc_config.encodeCodecConfig.hevcConfig.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+    p->nvenc_config.encodeCodecConfig.hevcConfig.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+  } else {
+    p->nvenc_config.encodeCodecConfig.h264Config.idrPeriod = p->fps * 2;
+    p->nvenc_config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
+    p->nvenc_config.encodeCodecConfig.h264Config.sliceMode = 0;
+    p->nvenc_config.encodeCodecConfig.h264Config.sliceModeData = 0;
+    p->nvenc_config.encodeCodecConfig.h264Config.enableIntraRefresh = 0;
+    p->nvenc_config.encodeCodecConfig.h264Config.disableDeblockingFilterIDC = 1;
+    p->nvenc_config.encodeCodecConfig.h264Config.outputAUD = 1;
+  }
 
   memset(&p->nvenc_init_params, 0, sizeof(p->nvenc_init_params));
   p->nvenc_init_params.version = NV_ENC_INITIALIZE_PARAMS_VER;
-  p->nvenc_init_params.encodeGUID = NV_ENC_CODEC_H264_GUID;
+  p->nvenc_init_params.encodeGUID = codec_guid;
   p->nvenc_init_params.presetGUID = NV_ENC_PRESET_P1_GUID;
   p->nvenc_init_params.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
   p->nvenc_init_params.encodeWidth = p->width;
@@ -1319,14 +1822,16 @@ static int setup_direct_nvenc(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
   p->nvenc_dll = dll;
   p->use_direct_nvenc = true;
   snprintf(info->encoder_name, sizeof(info->encoder_name),
-           "Direct NVENC (P1 ULL, ARGB Zero-Copy, 1-Slice, DeblockOff)");
+           "Direct NVENC %s (P1 ULL, ARGB Zero-Copy, 1-Slice)",
+           p->use_hevc ? "HEVC" : "H.264");
   return 0;
 #endif
 }
 
-static int setup_mf_h264_encoder(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
+static int setup_mf_video_encoder(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
+  const GUID *sub_guid = p->use_hevc ? &ZC_MFVideoFormat_HEVC : &ZC_MFVideoFormat_H264;
   MFT_REGISTER_TYPE_INFO in_t = {ZC_MFMediaType_Video, ZC_MFVideoFormat_NV12};
-  MFT_REGISTER_TYPE_INFO out_t = {ZC_MFMediaType_Video, ZC_MFVideoFormat_H264};
+  MFT_REGISTER_TYPE_INFO out_t = {ZC_MFMediaType_Video, *sub_guid};
   IMFActivate **acts = NULL;
   UINT32 count = 0;
 
@@ -1334,7 +1839,7 @@ static int setup_mf_h264_encoder(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
                          MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
                          &in_t, &out_t, &acts, &count);
   if (FAILED(hr) || count == 0) {
-    /* Fallback to any synchronous/async H264 encoder MFT */
+    /* Fallback to any synchronous/async encoder MFT */
     hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
                    MFT_ENUM_FLAG_ALL | MFT_ENUM_FLAG_SORTANDFILTER,
                    &in_t, &out_t, &acts, &count);
@@ -1343,7 +1848,7 @@ static int setup_mf_h264_encoder(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
 
   bool activated = false;
   for (UINT32 idx = 0; idx < count; ++idx) {
-    WCHAR name_w[128] = L"Hardware H.264 MFT";
+    WCHAR name_w[128] = L"Hardware Video MFT";
     UINT32 name_len = 0;
     IMFActivate_GetString(acts[idx], &MFT_FRIENDLY_NAME_Attribute, name_w, 128, &name_len);
     WideCharToMultiByte(CP_UTF8, 0, name_w, -1, info->encoder_name,
@@ -1395,11 +1900,11 @@ static int setup_mf_h264_encoder(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
     ICodecAPI_Release(codec);
   }
 
-  /* Output type first for H.264 encoders */
+  /* Output type first for video encoders */
   IMFMediaType *mt_out = NULL;
   MFCreateMediaType(&mt_out);
   IMFMediaType_SetGUID(mt_out, &ZC_MF_MT_MAJOR_TYPE, &ZC_MFMediaType_Video);
-  IMFMediaType_SetGUID(mt_out, &ZC_MF_MT_SUBTYPE, &ZC_MFVideoFormat_H264);
+  IMFMediaType_SetGUID(mt_out, &ZC_MF_MT_SUBTYPE, sub_guid);
   IMFMediaType_SetUINT32(mt_out, &ZC_MF_MT_AVG_BITRATE, p->bitrate_bps);
   IMFMediaType_SetUINT64(mt_out, &ZC_MF_MT_FRAME_SIZE,
                          ((UINT64)p->width << 32) | p->height);
@@ -1428,23 +1933,60 @@ static int setup_mf_h264_encoder(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
   return 0;
 }
 
-static int setup_mf_h264_decoder(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
-  HRESULT hr = CoCreateInstance(&ZC_CLSID_MSH264DecoderMFT, NULL,
-                                CLSCTX_INPROC_SERVER, &IID_IMFTransform,
-                                (void **)&p->dec_mft);
-  if (FAILED(hr)) return -20;
+static int setup_mf_video_decoder(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
+  const GUID *sub_guid = p->use_hevc ? &ZC_MFVideoFormat_HEVC : &ZC_MFVideoFormat_H264;
+  HRESULT hr = E_FAIL;
 
-  snprintf(info->decoder_name, sizeof(info->decoder_name),
-           "MS H.264 D3D11VA Hardware Decoder MFT");
+  if (!p->use_hevc) {
+    hr = CoCreateInstance(&ZC_CLSID_MSH264DecoderMFT, NULL,
+                          CLSCTX_INPROC_SERVER, &IID_IMFTransform,
+                          (void **)&p->dec_mft);
+    if (SUCCEEDED(hr) && p->dec_mft) {
+      snprintf(info->decoder_name, sizeof(info->decoder_name),
+               "MS H.264 D3D11VA Hardware Decoder MFT");
+    }
+  }
+
+  if (FAILED(hr) || !p->dec_mft) {
+    MFT_REGISTER_TYPE_INFO in_t = {ZC_MFMediaType_Video, *sub_guid};
+    MFT_REGISTER_TYPE_INFO out_t = {ZC_MFMediaType_Video, ZC_MFVideoFormat_NV12};
+    IMFActivate **acts = NULL;
+    UINT32 count = 0;
+    hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+                   MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                   &in_t, &out_t, &acts, &count);
+    if (FAILED(hr) || count == 0) {
+      hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+                     MFT_ENUM_FLAG_ALL | MFT_ENUM_FLAG_SORTANDFILTER,
+                     &in_t, &out_t, &acts, &count);
+    }
+    if (FAILED(hr) || count == 0) return -20;
+    for (UINT32 idx = 0; idx < count; ++idx) {
+      WCHAR name_w[128] = L"MF Video Decoder MFT";
+      UINT32 nlen = 0;
+      IMFActivate_GetString(acts[idx], &MFT_FRIENDLY_NAME_Attribute, name_w, 128, &nlen);
+      WideCharToMultiByte(CP_UTF8, 0, name_w, -1, info->decoder_name,
+                          sizeof(info->decoder_name), NULL, NULL);
+      hr = IMFActivate_ActivateObject(acts[idx], &IID_IMFTransform, (void **)&p->dec_mft);
+      if (SUCCEEDED(hr) && p->dec_mft) break;
+    }
+    for (UINT32 i = 0; i < count; ++i) IMFActivate_Release(acts[i]);
+    CoTaskMemFree(acts);
+    if (!p->dec_mft) return -20;
+  }
+
+  IMFAttributes *dattr = NULL;
+  if (SUCCEEDED(IMFTransform_GetAttributes(p->dec_mft, &dattr))) {
+    UINT32 is_async = 0;
+    if (SUCCEEDED(IMFAttributes_GetUINT32(dattr, &MF_TRANSFORM_ASYNC, &is_async)) && is_async) {
+      IMFAttributes_SetUINT32(dattr, &MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+    }
+    IMFAttributes_SetUINT32(dattr, &ZC_CODECAPI_AVLowLatencyMode, TRUE);
+    IMFAttributes_Release(dattr);
+  }
 
   IMFTransform_ProcessMessage(p->dec_mft, MFT_MESSAGE_SET_D3D_MANAGER,
                               (ULONG_PTR)p->dxgi_mgr);
-
-  IMFAttributes *dec_attr = NULL;
-  if (SUCCEEDED(IMFTransform_GetAttributes(p->dec_mft, &dec_attr))) {
-    IMFAttributes_SetUINT32(dec_attr, &ZC_CODECAPI_AVLowLatencyMode, TRUE);
-    IMFAttributes_Release(dec_attr);
-  }
 
   ICodecAPI *codec = NULL;
   if (SUCCEEDED(IMFTransform_QueryInterface(p->dec_mft, &ZC_IID_ICodecAPI, (void **)&codec))) {
@@ -1459,7 +2001,7 @@ static int setup_mf_h264_decoder(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
   IMFMediaType *mt_in = NULL;
   MFCreateMediaType(&mt_in);
   IMFMediaType_SetGUID(mt_in, &ZC_MF_MT_MAJOR_TYPE, &ZC_MFMediaType_Video);
-  IMFMediaType_SetGUID(mt_in, &ZC_MF_MT_SUBTYPE, &ZC_MFVideoFormat_H264);
+  IMFMediaType_SetGUID(mt_in, &ZC_MF_MT_SUBTYPE, sub_guid);
   IMFMediaType_SetUINT64(mt_in, &ZC_MF_MT_FRAME_SIZE,
                          ((UINT64)p->width << 32) | p->height);
   IMFMediaType_SetUINT64(mt_in, &ZC_MF_MT_FRAME_RATE,
@@ -1489,9 +2031,10 @@ static int setup_mf_h264_decoder(gpu_pipeline_t *p, gpu_pipeline_info_t *info) {
   return 0;
 }
 
-int gpu_pipeline_create(gpu_pipeline_t **out_pipe, uint32_t width,
-                        uint32_t height, uint32_t fps, uint32_t bitrate_bps,
-                        bool show_window, gpu_pipeline_info_t *out_info) {
+static int gpu_pipeline_create_mf_impl(gpu_pipeline_t **out_pipe, uint32_t width,
+                                       uint32_t height, uint32_t fps,
+                                       uint32_t bitrate_bps, bool show_window,
+                                       bool hevc, gpu_pipeline_info_t *out_info) {
   if (!out_pipe) return -1;
   QueryPerformanceFrequency(&g_qpc_freq);
   CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1499,6 +2042,10 @@ int gpu_pipeline_create(gpu_pipeline_t **out_pipe, uint32_t width,
 
   gpu_pipeline_t *p = (gpu_pipeline_t *)calloc(1, sizeof(*p));
   if (!p) return -1;
+  win_init_defaults(p);
+  zc_key_tracker_init(&p->key_tracker);
+  zc_input_ring_init(&p->input_ring);
+  p->use_hevc = hevc;
   p->width = width;
   p->height = height;
   p->fps = fps;
@@ -1525,21 +2072,36 @@ int gpu_pipeline_create(gpu_pipeline_t **out_pipe, uint32_t width,
   IMFDXGIDeviceManager_ResetDevice(p->dxgi_mgr, (IUnknown *)p->dev, p->dxgi_reset_token);
 
   if (setup_direct_nvenc(p, &info) != 0) {
-    rc = setup_mf_h264_encoder(p, &info);
+    rc = setup_mf_video_encoder(p, &info);
     if (rc != 0) {
       gpu_pipeline_destroy(p);
       return rc;
     }
   }
-  rc = setup_mf_h264_decoder(p, &info);
+  rc = setup_mf_video_decoder(p, &info);
   if (rc != 0) {
     gpu_pipeline_destroy(p);
     return rc;
   }
 
+  win_finish_show_window(p);
   if (out_info) *out_info = info;
   *out_pipe = p;
   return 0;
+}
+
+int gpu_pipeline_create(gpu_pipeline_t **out_pipe, uint32_t width,
+                        uint32_t height, uint32_t fps, uint32_t bitrate_bps,
+                        bool show_window, gpu_pipeline_info_t *out_info) {
+  return gpu_pipeline_create_mf_impl(out_pipe, width, height, fps, bitrate_bps,
+                                     show_window, false, out_info);
+}
+
+int gpu_pipeline_create_hevc(gpu_pipeline_t **out_pipe, uint32_t width,
+                             uint32_t height, uint32_t fps, uint32_t bitrate_bps,
+                             bool show_window, gpu_pipeline_info_t *out_info) {
+  return gpu_pipeline_create_mf_impl(out_pipe, width, height, fps, bitrate_bps,
+                                     show_window, true, out_info);
 }
 
 typedef struct {
@@ -4070,13 +4632,11 @@ static size_t zcvid_ec_pack_records(gpu_pipeline_t *p, const uint32_t *rec,
 static uint32_t zcvid_ec_unpack_records_ex(gpu_pipeline_t *p, const uint8_t *in, size_t in_len,
                                           uint32_t *out, uint32_t max_words, uint32_t ncls,
                                           bool tq_v4, zcvid_mv_dec_job_t *mv_job) {
-  if (in_len < 1U) return UINT32_MAX;
-  const bool tq_zcrb = (in[0] & 0x80U) != 0U;
-  const uint32_t chunks = in[0] & 0x7FU;
-  if (tq_zcrb && !tq_v4) return UINT32_MAX;
-  if (chunks < 1U || chunks > ZCVID_EC_MAX_CHUNKS || in_len < 1U + (size_t)chunks * 8U) {
+  if (zc_pkt_zcv_validate_ec_records_hdr(in, in_len, max_words, tq_v4) != ZC_PKT_ZCV_OK) {
     return UINT32_MAX;
   }
+  const bool tq_zcrb = (in[0] & 0x80U) != 0U;
+  const uint32_t chunks = in[0] & 0x7FU;
   zcvid_ec_job_t job;
   job.p = p;
   job.mv_job = mv_job;
@@ -5149,6 +5709,9 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
   if (!out_pipe || !out_info || width == 0U || height == 0U || (width & 1U) != 0U) return -1;
   gpu_pipeline_t *p = (gpu_pipeline_t *)calloc(1, sizeof(*p));
   if (!p) return -1;
+  win_init_defaults(p);
+  zc_key_tracker_init(&p->key_tracker);
+  zc_input_ring_init(&p->input_ring);
 
   p->width = width;
   p->height = height;
@@ -5222,6 +5785,7 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
     gpu_pipeline_destroy(p);
     return -31;
   }
+  win_finish_show_window(p);
   *out_pipe = p;
   if (out_info) *out_info = info;
   return 0;
@@ -5498,6 +6062,9 @@ int gpu_pipeline_create_pyrowave(gpu_pipeline_t **out_pipe, uint32_t width,
 
   gpu_pipeline_t *p = (gpu_pipeline_t *)calloc(1, sizeof(*p));
   if (!p) return -1;
+  win_init_defaults(p);
+  zc_key_tracker_init(&p->key_tracker);
+  zc_input_ring_init(&p->input_ring);
   p->use_pyrowave = true;
   p->width = width;
   p->height = height;
@@ -5583,6 +6150,7 @@ int gpu_pipeline_create_pyrowave(gpu_pipeline_t **out_pipe, uint32_t width,
            "Pyrowave Vulkan Wavelet Decoder (%s, BT.709 4:2:0)",
            dec_interop_ok ? "D3D11 Zero-Copy" : "CPU Staging");
 
+  win_finish_show_window(p);
   *out_pipe = p;
   if (out_info) *out_info = info;
   return 0;
@@ -5688,14 +6256,16 @@ static void win32_hahn_weil_rc_step(gpu_pipeline_t *p, uint32_t target_words,
     b[4U + k] = 2.2 - 1.4 * fabs(qp_steps[k] - d_opt) - 0.01 * (double)k;
   }
 
-  /* Run Tool 7 Z_2-affine TreeSurg on a 13-node 3-level CTU hierarchy */
+  /* Run Tool 7 Z_2-affine TreeSurg on a 13-node 3-level CTU hierarchy (0 malloc) */
   static const uint32_t ts_eu[12] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4};
   static const uint32_t ts_ev[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
   uint32_t ts_rank[13];
   for (uint32_t i = 0U; i < 13U; ++i) ts_rank[i] = i;
   uint8_t ts_dec[13];
+  _Alignas(64) uint8_t ts_scratch[8192];
   zcvid_sxii_treesurg_stats_t ts_st =
-      zcvid_sxii_treesurg_z2_mis(13U, ts_eu, ts_ev, 12U, ts_rank, ts_dec);
+      zcvid_sxii_treesurg_z2_mis_scratch(13U, ts_eu, ts_ev, 12U, ts_rank, ts_dec,
+                                         ts_scratch, sizeof(ts_scratch));
   p->hw_treesurg_rounds += (uint64_t)ts_st.rounds;
   p->hw_frames++;
 
@@ -5805,6 +6375,11 @@ void gpu_pipeline_force_synth(gpu_pipeline_t *p, bool enable) {
 
 void gpu_pipeline_destroy(gpu_pipeline_t *p) {
   if (!p) return;
+  if (g_ll_kbd_pipe == p) win_unhook_ll_kbd();
+  if (p->mouse_locked) win_set_mouse_lock(p, false);
+  gpu_pipeline_flush_release_all(p);
+  if (p->remote_cursor_srv) ID3D11ShaderResourceView_Release(p->remote_cursor_srv);
+  if (p->remote_cursor_tex) ID3D11Texture2D_Release(p->remote_cursor_tex);
 #ifdef ZC_HAVE_PYROWAVE
   if (p->pyro) zc_pyro_destroy(p->pyro);
   release_pyrowave_dec_shared(p);
@@ -5988,7 +6563,11 @@ void gpu_pipeline_destroy(gpu_pipeline_t *p) {
   if (p->ctx1) ID3D11DeviceContext1_Release(p->ctx1);
   if (p->ctx) ID3D11DeviceContext_Release(p->ctx);
   if (p->dev) ID3D11Device_Release(p->dev);
-  if (p->hwnd) DestroyWindow(p->hwnd);
+  if (p->hwnd) {
+    SetWindowLongPtrA(p->hwnd, GWLP_USERDATA, 0);
+    DestroyWindow(p->hwnd);
+  }
+  if (p->shell32_dll) FreeLibrary(p->shell32_dll);
   free(p->zcvid_sort_a);
   free(p->zcvid_sort_b);
   zcvid_pool_destroy(p->zcvid_pool);
@@ -6090,7 +6669,7 @@ static void win_resize_swapchain_if_needed(gpu_pipeline_t *p) {
       p->bb_h = p->win_h;
     }
   }
-  win_compute_fit_rect(p->width, p->height, p->bb_w, p->bb_h, &p->video_dst_rect);
+  win_compute_scale_rect(p->width, p->height, p->bb_w, p->bb_h, p->scale_mode, &p->video_dst_rect);
 }
 
 static int vp_blit_to_backbuffer(gpu_pipeline_t *p, ID3D11Texture2D *src_tex,
@@ -6157,6 +6736,14 @@ static int vp_blit_to_backbuffer(gpu_pipeline_t *p, ID3D11Texture2D *src_tex,
   ID3D11VideoContext_VideoProcessorSetStreamSourceRect(p->vctx, p->vp, 0, TRUE, &sr);
   ID3D11VideoContext_VideoProcessorSetStreamDestRect(p->vctx, p->vp, 0, TRUE, &dr);
   ID3D11VideoContext_VideoProcessorSetOutputTargetRect(p->vctx, p->vp, TRUE, &out_r);
+  {
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs = {0};
+    out_cs.RGB_Range = p->full_range ? 0U : 1U;
+    out_cs.YCbCr_Matrix = 1U;
+    out_cs.Nominal_Range = p->full_range ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+                                         : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    ID3D11VideoContext_VideoProcessorSetOutputColorSpace(p->vctx, p->vp, &out_cs);
+  }
 
   D3D11_VIDEO_PROCESSOR_STREAM stream = {0};
   stream.Enable = TRUE;
@@ -6165,6 +6752,104 @@ static int vp_blit_to_backbuffer(gpu_pipeline_t *p, ID3D11Texture2D *src_tex,
   ID3D11VideoProcessorOutputView_Release(ov);
   ID3D11VideoProcessorInputView_Release(iv);
   return SUCCEEDED(hr) ? 0 : -1;
+}
+
+static HRESULT win_present_frame(gpu_pipeline_t *p) {
+  UINT sync = 0U;
+  UINT flags = 0U;
+  uint64_t now_us = qpc_now_us();
+  if (p->vsync_mode == ZC_VSYNC_ON) {
+    sync = 1U;
+    flags = 0U;
+  } else if (p->vsync_mode == ZC_VSYNC_ADAPTIVE) {
+    uint64_t budget_us = (p->fps > 0U) ? (1000000ULL / (uint64_t)p->fps) : 16667ULL;
+    if (p->last_present_us != 0ULL && (now_us - p->last_present_us) > budget_us + 2000ULL) {
+      sync = 0U;
+      flags = p->tearing_supported ? DXGI_PRESENT_ALLOW_TEARING : 0U;
+    } else {
+      sync = 1U;
+      flags = 0U;
+    }
+  } else {
+    sync = 0U;
+    flags = p->tearing_supported ? DXGI_PRESENT_ALLOW_TEARING : 0U;
+  }
+  p->last_present_us = now_us;
+  return IDXGISwapChain1_Present(p->swapchain, sync, flags);
+}
+
+static void win_draw_remote_cursor(gpu_pipeline_t *p, ID3D11Texture2D *backbuf) {
+  if (!p || !p->remote_cursor_valid || !p->remote_cursor.visible || !p->hud_ready || !backbuf) return;
+  if (!p->remote_cursor_tex) {
+    /* Initialize 32x32 BGRA cursor texture if no shape arrived yet. */
+    if (p->remote_cursor_tex_hash == 0U && p->remote_cursor.data_len == 0U) {
+      memset(p->remote_cursor_pixels, 0, sizeof(p->remote_cursor_pixels));
+      for (uint32_t y = 0U; y < 16U; ++y) {
+        for (uint32_t x = 0U; x <= y && x < 12U; ++x) {
+          bool border = (x == 0U || x == y || y == 15U);
+          p->remote_cursor_pixels[y * 32U + x] = border ? 0xFF000000U : 0xFFFFFFFFU;
+        }
+      }
+    }
+    D3D11_TEXTURE2D_DESC td = {0};
+    td.Width = 32U;
+    td.Height = 32U;
+    td.MipLevels = 1U;
+    td.ArraySize = 1U;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1U;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd = {p->remote_cursor_pixels, 32U * 4U, 0U};
+    if (FAILED(ID3D11Device_CreateTexture2D(p->dev, &td, &sd, &p->remote_cursor_tex)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(p->dev, (ID3D11Resource *)p->remote_cursor_tex,
+                                                     NULL, &p->remote_cursor_srv))) {
+      return;
+    }
+    p->remote_cursor_tex_hash = p->remote_cursor.shape_hash ? p->remote_cursor.shape_hash : 1U;
+  }
+  uint32_t bw = p->bb_w ? p->bb_w : p->width;
+  uint32_t bh = p->bb_h ? p->bb_h : p->height;
+  RECT dst = p->video_dst_rect;
+  if (dst.right <= dst.left || dst.bottom <= dst.top) {
+    dst.left = 0; dst.top = 0; dst.right = (LONG)bw; dst.bottom = (LONG)bh;
+  }
+  float fx = (float)dst.left + ((float)p->remote_cursor.x * (float)(dst.right - dst.left)) /
+                                   (float)(p->width ? p->width : 1U);
+  float fy = (float)dst.top + ((float)p->remote_cursor.y * (float)(dst.bottom - dst.top)) /
+                                  (float)(p->height ? p->height : 1U);
+  float cw = 32.0f;
+  float ch = 32.0f;
+  float x0 = -1.0f + (2.0f * fx) / (float)bw;
+  float x1 = -1.0f + (2.0f * (fx + cw)) / (float)bw;
+  float y0 = 1.0f - (2.0f * fy) / (float)bh;
+  float y1 = 1.0f - (2.0f * (fy + ch)) / (float)bh;
+  float rect_ndc[4] = {x0, y0, x1, y1};
+  ID3D11DeviceContext_UpdateSubresource(p->ctx, (ID3D11Resource *)p->hud_cbuf, 0, NULL, rect_ndc, 0, 0);
+
+  ID3D11RenderTargetView *rtv = NULL;
+  if (FAILED(ID3D11Device_CreateRenderTargetView(p->dev, (ID3D11Resource *)backbuf, NULL, &rtv))) {
+    return;
+  }
+  D3D11_VIEWPORT vp = {0.0f, 0.0f, (float)bw, (float)bh, 0.0f, 1.0f};
+  ID3D11DeviceContext_RSSetViewports(p->ctx, 1, &vp);
+  ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 1, &rtv, NULL);
+  const float bf[4] = {0, 0, 0, 0};
+  ID3D11DeviceContext_OMSetBlendState(p->ctx, p->hud_blend, bf, 0xFFFFFFFFU);
+  ID3D11DeviceContext_IASetInputLayout(p->ctx, NULL);
+  ID3D11DeviceContext_IASetPrimitiveTopology(p->ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  ID3D11DeviceContext_VSSetShader(p->ctx, p->hud_vs, NULL, 0);
+  ID3D11DeviceContext_VSSetConstantBuffers(p->ctx, 0, 1, &p->hud_cbuf);
+  ID3D11DeviceContext_PSSetShader(p->ctx, p->hud_ps, NULL, 0);
+  ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 1, &p->remote_cursor_srv);
+  ID3D11DeviceContext_PSSetSamplers(p->ctx, 0, 1, &p->hud_smp);
+  ID3D11DeviceContext_Draw(p->ctx, 4, 0);
+
+  ID3D11ShaderResourceView *null_srv = NULL;
+  ID3D11DeviceContext_PSSetShaderResources(p->ctx, 0, 1, &null_srv);
+  ID3D11DeviceContext_OMSetBlendState(p->ctx, NULL, bf, 0xFFFFFFFFU);
+  ID3D11DeviceContext_OMSetRenderTargets(p->ctx, 0, NULL, NULL);
+  ID3D11RenderTargetView_Release(rtv);
 }
 
 static void win_draw_hud(gpu_pipeline_t *p, ID3D11Texture2D *backbuf) {
@@ -6404,6 +7089,15 @@ static bool build_capture_hints(gpu_pipeline_t *p, const DXGI_OUTDUPL_FRAME_INFO
   return true;
 }
 
+static uint32_t zc_fnv1a32(const uint8_t *data, size_t len, uint32_t seed) {
+  uint32_t h = seed ? seed : 2166136261U;
+  for (size_t i = 0U; i < len; ++i) {
+    h ^= (uint32_t)data[i];
+    h *= 16777619U;
+  }
+  return h;
+}
+
 static void update_desktop_cursor(gpu_pipeline_t *p, const DXGI_OUTDUPL_FRAME_INFO *fi) {
   p->cursor_prev_x = p->cursor_x;
   p->cursor_prev_y = p->cursor_y;
@@ -6424,11 +7118,104 @@ static void update_desktop_cursor(gpu_pipeline_t *p, const DXGI_OUTDUPL_FRAME_IN
         p->dupl, p->cursor_shape_cap, p->cursor_shape, &req, &p->cursor_info);
     if (SUCCEEDED(hr)) {
       p->cursor_has_shape = true;
+      uint32_t h = zc_fnv1a32((const uint8_t *)&p->cursor_info, sizeof(p->cursor_info), 2166136261U);
+      if (req > 0U && req <= p->cursor_shape_cap) {
+        h = zc_fnv1a32(p->cursor_shape, req, h);
+      }
+      p->cursor_shape_hash = h;
+    }
+  }
+  p->cursor_pkt_dirty = true;
+}
+
+bool gpu_pipeline_poll_cursor_update(gpu_pipeline_t *pipe, zc_cursor_pkt_t *out_cur) {
+  if (!pipe || !out_cur || !pipe->separate_cursor || !pipe->cursor_pkt_dirty) return false;
+  pipe->cursor_pkt_dirty = false;
+  memset(out_cur, 0, sizeof(*out_cur));
+  uint32_t desk_w = pipe->dupl_stage_w ? pipe->dupl_stage_w : pipe->width;
+  uint32_t desk_h = pipe->dupl_stage_h ? pipe->dupl_stage_h : pipe->height;
+  out_cur->seq = ++pipe->cursor_pkt_seq;
+  out_cur->x = (desk_w > 0U && desk_w != pipe->width)
+                   ? (int32_t)(((int64_t)pipe->cursor_x * (int64_t)pipe->width) / (int64_t)desk_w)
+                   : pipe->cursor_x;
+  out_cur->y = (desk_h > 0U && desk_h != pipe->height)
+                   ? (int32_t)(((int64_t)pipe->cursor_y * (int64_t)pipe->height) / (int64_t)desk_h)
+                   : pipe->cursor_y;
+  out_cur->visible = pipe->cursor_visible ? 1U : 0U;
+  out_cur->shape_hash = pipe->cursor_shape_hash;
+
+  if (pipe->cursor_has_shape && pipe->cursor_shape &&
+      (pipe->cursor_last_sent_hash != pipe->cursor_shape_hash || (pipe->cursor_pkt_seq & 31U) == 1U)) {
+    uint32_t cw = pipe->cursor_info.Width;
+    uint32_t ch = (pipe->cursor_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
+                      ? (pipe->cursor_info.Height / 2U)
+                      : pipe->cursor_info.Height;
+    if (cw > 0U && ch > 0U) {
+      uint16_t dw = (cw <= 16U) ? (uint16_t)cw : 16U;
+      uint16_t dh = (ch <= 16U) ? (uint16_t)ch : 16U;
+      const UINT pitch = pipe->cursor_info.Pitch;
+      for (uint16_t y = 0U; y < dh; ++y) {
+        uint32_t sy = ((uint32_t)y * ch) / dh;
+        for (uint16_t x = 0U; x < dw; ++x) {
+          uint32_t sx = ((uint32_t)x * cw) / dw;
+          uint8_t *dp = out_cur->data + ((size_t)y * dw + x) * 4U;
+          if (pipe->cursor_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+            const uint8_t *sp = pipe->cursor_shape + (size_t)sy * pitch + (size_t)sx * 4U;
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];
+          } else if (pipe->cursor_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+            const uint8_t *sp = pipe->cursor_shape + (size_t)sy * pitch + (size_t)sx * 4U;
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255U;
+          } else {
+            const uint8_t *and_row = pipe->cursor_shape + (size_t)sy * pitch;
+            const uint8_t *xor_row = pipe->cursor_shape + (size_t)(sy + ch) * pitch;
+            uint8_t mask = (uint8_t)(0x80U >> (sx & 7U));
+            bool a = (and_row[sx >> 3] & mask) != 0U;
+            bool xr = (xor_row[sx >> 3] & mask) != 0U;
+            if (a && !xr) {
+              dp[0] = 0U; dp[1] = 0U; dp[2] = 0U; dp[3] = 0U;
+            } else if (!a && xr) {
+              dp[0] = 255U; dp[1] = 255U; dp[2] = 255U; dp[3] = 255U;
+            } else if (!a && !xr) {
+              dp[0] = 0U; dp[1] = 0U; dp[2] = 0U; dp[3] = 255U;
+            } else {
+              dp[0] = 220U; dp[1] = 220U; dp[2] = 220U; dp[3] = 220U;
+            }
+          }
+        }
+      }
+      out_cur->width = dw;
+      out_cur->height = dh;
+      out_cur->kind = 2U;
+      out_cur->data_len = (uint16_t)(dw * dh * 4U);
+      pipe->cursor_last_sent_hash = pipe->cursor_shape_hash;
+    }
+  }
+  return true;
+}
+
+void gpu_pipeline_apply_remote_cursor(gpu_pipeline_t *pipe, const zc_cursor_pkt_t *cur) {
+  if (!pipe || !cur) return;
+  pipe->remote_cursor = *cur;
+  pipe->remote_cursor_valid = true;
+  if (cur->data_len >= 4U && cur->width > 0U && cur->height > 0U &&
+      cur->width <= 32U && cur->height <= 32U &&
+      (size_t)cur->width * (size_t)cur->height * 4U <= (size_t)cur->data_len) {
+    memset(pipe->remote_cursor_pixels, 0, sizeof(pipe->remote_cursor_pixels));
+    for (uint16_t y = 0U; y < cur->height; ++y) {
+      memcpy(&pipe->remote_cursor_pixels[y * 32U],
+             cur->data + (size_t)y * cur->width * 4U,
+             (size_t)cur->width * 4U);
+    }
+    pipe->remote_cursor_tex_hash = cur->shape_hash ? cur->shape_hash : 1U;
+    if (pipe->remote_cursor_tex && pipe->ctx) {
+      ID3D11DeviceContext_UpdateSubresource(pipe->ctx, (ID3D11Resource *)pipe->remote_cursor_tex,
+                                            0, NULL, pipe->remote_cursor_pixels, 32U * 4U, 0);
     }
   }
 }
 
 static void draw_desktop_cursor(gpu_pipeline_t *p, uint32_t desk_w, uint32_t desk_h) {
+  if (p->separate_cursor) return;
   if (!p->cursor_visible || !p->cursor_has_shape || !p->cursor_shape) return;
   uint32_t cw = p->cursor_info.Width;
   uint32_t ch = (p->cursor_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
@@ -7674,11 +8461,11 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
         } else {
           (void)vp_blit_to_backbuffer(p, p->pyro_dec_tex, 0U, backbuf);
         }
+        win_draw_remote_cursor(p, backbuf);
         win_draw_hud(p, backbuf);
         ID3D11Texture2D_Release(backbuf);
       }
-      UINT present_flags = p->tearing_supported ? DXGI_PRESENT_ALLOW_TEARING : 0;
-      IDXGISwapChain1_Present(p->swapchain, 0, present_flags);
+      win_present_frame(p);
     } else {
       ID3D11DeviceContext_Flush(p->ctx);
     }
@@ -8010,11 +8797,11 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
             if (blit_err++ < 5) gpu_log_err("[GPU][DEC] zcvid vp_blit_to_backbuffer failed!\n");
           }
         }
+        win_draw_remote_cursor(p, backbuf);
         win_draw_hud(p, backbuf);
         ID3D11Texture2D_Release(backbuf);
       }
-      UINT present_flags = p->tearing_supported ? DXGI_PRESENT_ALLOW_TEARING : 0;
-      IDXGISwapChain1_Present(p->swapchain, 0, present_flags);
+      win_present_frame(p);
     } else {
       ID3D11DeviceContext_Flush(p->ctx);
     }
@@ -8135,7 +8922,10 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
       if (vp_blit_to_backbuffer(p, dec_tex, dec_sub, backbuf) != 0 && dec_err_count++ < 10) {
         gpu_log_err("[GPU][DEC] h264 vp_blit_to_backbuffer failed!\n");
       }
-      if (p->show_window) win_draw_hud(p, backbuf);
+      if (p->show_window) {
+        win_draw_remote_cursor(p, backbuf);
+        win_draw_hud(p, backbuf);
+      }
       ID3D11Texture2D_Release(backbuf);
     } else if (dec_err_count++ < 10) {
       gpu_log_err("[GPU][DEC] SwapChain GetBuffer failed: hr=0x%08lx\n",
@@ -8144,8 +8934,7 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
     ID3D11Texture2D_Release(dec_tex);
 
     if (p->show_window) {
-      UINT present_flags = p->tearing_supported ? DXGI_PRESENT_ALLOW_TEARING : 0;
-      HRESULT hr_prs = IDXGISwapChain1_Present(p->swapchain, 0, present_flags);
+      HRESULT hr_prs = win_present_frame(p);
       if (FAILED(hr_prs) && dec_err_count++ < 10) {
         gpu_log_err("[GPU][DEC] SwapChain Present failed: hr=0x%08lx\n",
                     (unsigned long)hr_prs);
@@ -8162,15 +8951,18 @@ int gpu_pipeline_decode_and_present(gpu_pipeline_t *p,
 }
 
 bool gpu_pipeline_pump_events(gpu_pipeline_t *p) {
+  if (!p) return false;
+  win_finish_show_window(p);
   MSG msg;
   while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
     if (msg.message == WM_QUIT) {
       p->window_closed = true;
-      return false;
+      break;
     }
     TranslateMessage(&msg);
     DispatchMessageA(&msg);
   }
+  win_drain_input_ring(p);
   return !p->window_closed;
 }
 

@@ -37,13 +37,16 @@ int main(int argc, char **argv) {
   uint32_t bitrate_bps = 25000000;
   size_t num_frames = 240;
   uint8_t fec_shards = 1;
+  bool fec_explicit = false;
+  bool fec_auto = false;
   bool show_window = false;
   zc_net_impair_t impair = {0};
 
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--live") == 0) show_window = true;
-    else if (strcmp(argv[i], "--no-fec") == 0) fec_shards = 0;
-    else if (strcmp(argv[i], "--fec") == 0 && i + 1 < argc) fec_shards = (uint8_t)atoi(argv[++i]);
+    else if (strcmp(argv[i], "--no-fec") == 0) { fec_shards = 0; fec_explicit = true; }
+    else if (strcmp(argv[i], "--fec") == 0 && i + 1 < argc) { fec_shards = (uint8_t)atoi(argv[++i]); fec_explicit = true; }
+    else if (strcmp(argv[i], "--fec-auto") == 0) { fec_auto = true; fec_explicit = true; }
     else if (strcmp(argv[i], "--loss") == 0 && i + 1 < argc) impair.loss_pct = atoi(argv[++i]);
     else if (strcmp(argv[i], "--burst") == 0 && i + 2 < argc) {
       impair.burst_prob_pct = atoi(argv[++i]);
@@ -71,6 +74,10 @@ int main(int argc, char **argv) {
     }
     else if (strcmp(argv[i], "--bitrate") == 0 && i + 1 < argc) bitrate_bps = (uint32_t)atoi(argv[++i]);
     else if (strcmp(argv[i], "--synth") == 0) gpu_pipeline_force_synth(NULL, true);
+  }
+
+  if (!fec_explicit && (impair.loss_pct > 0 || impair.burst_prob_pct > 0)) {
+    fec_auto = true;
   }
 
   timeBeginPeriod(1);
@@ -122,8 +129,13 @@ int main(int argc, char **argv) {
   printf("=== zcrudp::nextgen + D3D11/DXGI Zero-Copy Video Pipeline ===\n");
   printf("GPU Adapter   : %s\n", info.adapter_name);
   printf("Video Encoder : %s | Decoder: %s\n", info.encoder_name, info.decoder_name);
-  printf("Config        : %ux%u @ %u fps (%u Mbps) | Cauchy GF(2^8) FEC=%u shards\n",
-         width, height, fps, bitrate_bps / 1000000U, fec_shards);
+  if (fec_auto) {
+    printf("Config        : %ux%u @ %u fps (%u Mbps) | Cauchy GF(2^8) FEC=AUTO (GE P2, max %u)\n",
+           width, height, fps, bitrate_bps / 1000000U, (unsigned)ZC_MAX_PARITY_SHARDS);
+  } else {
+    printf("Config        : %ux%u @ %u fps (%u Mbps) | Cauchy GF(2^8) FEC=%u shards\n",
+           width, height, fps, bitrate_bps / 1000000U, fec_shards);
+  }
   printf("Net Impair    : loss=%d%% | burst=%d%% (len=%d) | reorder=%d%% | dup=%d%% | owd=%uus + jitter=%uus\n\n",
          impair.loss_pct, impair.burst_prob_pct, impair.burst_len,
          impair.reorder_pct, impair.dup_pct, impair.base_owd_us, impair.jitter_us);
@@ -174,10 +186,29 @@ int main(int argc, char **argv) {
 
     if (f >= warmup) sent_frames++;
 
+    uint16_t k_src = (uint16_t)((bs_len + ZC_FRAG_MTU - 1U) / ZC_FRAG_MTU);
+    if (k_src == 0U) k_src = 1U;
+    if (fec_auto && f > 0U) {
+      rudp_fec_alloc_plan_s fplan;
+      if (zc_video_tx_recommend_fec(tx, f, k_src, 1000000ULL / (fps ? fps : 120U),
+                                    1073742U /* 1e-3 */, ZC_MAX_PARITY_SHARDS,
+                                    &fplan) == 0) {
+        uint16_t r_sel = fplan.r_parity;
+        if (tx->ge_est.p_loss_ppm > 0U && r_sel == 0U) r_sel = 1U;
+        if (r_sel > ZC_MAX_PARITY_SHARDS) r_sel = ZC_MAX_PARITY_SHARDS;
+        tx->fec_shards = (uint8_t)r_sel;
+      }
+    }
+    uint64_t drops_pre_tx = tx->packets_dropped_sim;
+    uint32_t expected_pkts = (uint32_t)k_src + (uint32_t)tx->fec_shards;
+
     uint64_t t_tx0 = qpc_now_us();
     zc_video_tx_send_frame(tx, (uintptr_t)tx_sock, &bind_addr, addr_len,
                            f, bs, bs_len, keyframe, t_tx0, (f >= warmup));
     uint64_t t_tx1 = qpc_now_us();
+
+    uint32_t frame_drops = (uint32_t)(tx->packets_dropped_sim - drops_pre_tx);
+    uint32_t frame_acked = (expected_pkts > frame_drops) ? (expected_pkts - frame_drops) : 0U;
 
     uint64_t t_rx0 = qpc_now_us();
     bool got_frame = false;
@@ -218,6 +249,14 @@ int main(int argc, char **argv) {
       }
     }
     uint64_t t_rx1 = qpc_now_us();
+
+    if (frame_acked > 0U) {
+      uint32_t owd_est = (t_rx1 > t_rx0) ? (uint32_t)(t_rx1 - t_rx0) : 1U;
+      zc_video_tx_on_ack_at(tx, t_rx1, owd_est, frame_acked * ZC_FRAG_MTU, 0U);
+    }
+    if (frame_drops > 0U) {
+      zc_video_tx_on_nack(tx, frame_drops);
+    }
 
     if (!got_frame) continue;
 

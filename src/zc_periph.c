@@ -1,4 +1,10 @@
 #ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
 #ifndef COBJMACROS
 #define COBJMACROS
 #endif
@@ -8,6 +14,7 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <propidl.h>
 #include <xinput.h>
 #else
@@ -28,7 +35,11 @@
 #endif
 #endif
 
+#ifdef _WIN32
+#include <direct.h>
+#endif
 #include "zc_periph.h"
+#include "zc_pkt_zcv_validator.h"
 #include "gpu_vulkan_probe.h"
 
 #include <stdlib.h>
@@ -72,8 +83,7 @@ int zc_input_pack(const zc_input_event_t *ev, uint8_t out[ZC_INPUT_PKT_SIZE]) {
 }
 
 int zc_input_unpack(const uint8_t *buf, size_t len, zc_input_event_t *out) {
-  if (!buf || !out || len < ZC_INPUT_PKT_SIZE) return -1;
-  if (memcmp(buf, ZC_INPUT_MAGIC, 4) != 0) return -1;
+  if (!out || zc_pkt_zcv_validate_input(buf, len) != ZC_PKT_ZCV_OK) return -1;
   out->kind = buf[4];
   out->flags = buf[5];
   out->code = rd_u16_le(buf + 6);
@@ -100,8 +110,7 @@ int zc_gamepad_pack(const zc_gamepad_state_t *gp, uint8_t out[ZC_GAMEPAD_PKT_SIZ
 }
 
 int zc_gamepad_unpack(const uint8_t *buf, size_t len, zc_gamepad_state_t *out) {
-  if (!buf || !out || len < ZC_GAMEPAD_PKT_SIZE) return -1;
-  if (memcmp(buf, ZC_GAMEPAD_MAGIC, 4) != 0) return -1;
+  if (!out || zc_pkt_zcv_validate_gamepad(buf, len) != ZC_PKT_ZCV_OK) return -1;
   out->index = buf[4];
   out->connected = buf[5];
   out->buttons = rd_u16_le(buf + 6);
@@ -112,6 +121,25 @@ int zc_gamepad_unpack(const uint8_t *buf, size_t len, zc_gamepad_state_t *out) {
   out->rx = (int16_t)rd_u16_le(buf + 14);
   out->ry = (int16_t)rd_u16_le(buf + 16);
   out->seq = rd_u32_le(buf + 20);
+  return 0;
+}
+
+int zc_rumble_pack(const zc_rumble_event_t *rb, uint8_t out[ZC_RUMBLE_PKT_SIZE]) {
+  if (!rb || !out || rb->index >= ZC_MAX_GAMEPADS) return -1;
+  memcpy(out, ZC_RUMBLE_MAGIC, 4);
+  out[4] = rb->index;
+  out[5] = rb->left_motor;
+  out[6] = rb->right_motor;
+  out[7] = rb->reserved;
+  return (int)ZC_RUMBLE_PKT_SIZE;
+}
+
+int zc_rumble_unpack(const uint8_t *buf, size_t len, zc_rumble_event_t *out) {
+  if (!out || zc_pkt_zcv_validate_rumble(buf, len) != ZC_PKT_ZCV_OK) return -1;
+  out->index = buf[4];
+  out->left_motor = buf[5];
+  out->right_motor = buf[6];
+  out->reserved = buf[7];
   return 0;
 }
 
@@ -310,23 +338,14 @@ int zc_audio_encode_packet(const char magic[4], uint32_t seq, uint8_t channels,
 int zc_audio_decode_packet(const uint8_t *pkt, size_t pkt_len,
                            zc_audio_hdr_t *out_hdr, int16_t *out_pcm,
                            size_t max_samples_total) {
-  if (!pkt || pkt_len < ZC_AUDIO_HDR_SIZE || !out_pcm) return -1;
-  if (memcmp(pkt, ZC_AUDIO_OUT_MAGIC, 4) != 0 &&
-      memcmp(pkt, ZC_AUDIO_MIC_MAGIC, 4) != 0) {
-    return -1;
-  }
+  if (!out_pcm || zc_pkt_zcv_validate_audio(pkt, pkt_len) != ZC_PKT_ZCV_OK) return -1;
   uint8_t channels = pkt[12];
   uint8_t codec = pkt[13];
   uint16_t samples_per_ch = rd_u16_le(pkt + 14);
-  if ((channels != 1U && channels != 2U) || codec != ZC_AUDIO_CODEC_ADPCM ||
-      samples_per_ch == 0U) {
-    return -1;
-  }
   size_t total_samples = (size_t)samples_per_ch * channels;
   if (total_samples > max_samples_total) return -1;
   size_t state_bytes = (size_t)channels * 4U;
   size_t nibble_bytes = (total_samples + 1U) / 2U;
-  if (pkt_len < ZC_AUDIO_HDR_SIZE + state_bytes + nibble_bytes) return -1;
 
   if (out_hdr) {
     memcpy(out_hdr->magic, pkt, 4);
@@ -467,6 +486,8 @@ static const IID ZC_IID_IAudioCaptureClient = {
     0xC8ADBD64, 0xE71E, 0x48A0, {0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}};
 static const IID ZC_IID_IAudioRenderClient = {
     0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2}};
+static const IID ZC_IID_IAudioEndpointVolume = {
+    0x5CDF2C82, 0x841E, 0x4546, {0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A}};
 static const PROPERTYKEY ZC_PKEY_Device_FriendlyName = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}},
     14};
@@ -560,9 +581,19 @@ typedef void (*pfn_vigem_target_free_t)(PVIGEM_TARGET);
 typedef ULONG (*pfn_vigem_target_add_t)(PVIGEM_CLIENT, PVIGEM_TARGET);
 typedef ULONG (*pfn_vigem_target_remove_t)(PVIGEM_CLIENT, PVIGEM_TARGET);
 typedef ULONG (*pfn_vigem_target_x360_update_t)(PVIGEM_CLIENT, PVIGEM_TARGET, zc_xusb_report_t);
+typedef VOID (CALLBACK *pfn_vigem_x360_notify_cb_t)(PVIGEM_CLIENT, PVIGEM_TARGET, UCHAR, UCHAR, UCHAR, LPVOID);
+typedef ULONG (*pfn_vigem_target_x360_register_notification_t)(
+    PVIGEM_CLIENT, PVIGEM_TARGET, pfn_vigem_x360_notify_cb_t, LPVOID);
+typedef void (*pfn_vigem_target_x360_unregister_notification_t)(PVIGEM_TARGET);
+
+/* Dynamic Windows Ink Synthetic Pointer Device definitions */
+typedef HANDLE (WINAPI *pfn_create_synth_ptr_t)(DWORD, ULONG, DWORD);
+typedef BOOL (WINAPI *pfn_inject_synth_ptr_t)(HANDLE, const POINTER_TYPE_INFO *, UINT32);
+typedef void (WINAPI *pfn_destroy_synth_ptr_t)(HANDLE);
 
 /* Dynamic XInput definition */
 typedef DWORD (WINAPI *pfn_xinput_get_state_t)(DWORD, XINPUT_STATE *);
+typedef DWORD (WINAPI *pfn_xinput_set_state_t)(DWORD, XINPUT_VIBRATION *);
 
 #else /* POSIX / Linux */
 
@@ -692,6 +723,19 @@ struct zc_input_injector_s {
   bool enable_kb_mouse;
   bool enable_gamepad;
   uint32_t display_idx;
+  uint8_t key_down_std[32];
+  uint8_t key_down_ext[32];
+  uint8_t mouse_btn_mask;
+  uint32_t last_discrete_seq;
+  bool have_discrete_seq;
+  zc_input_dry_run_cb_t dry_run_cb;
+  void *dry_run_ud;
+  zc_rumble_cb_t rumble_cb;
+  void *rumble_ud;
+  struct {
+    zc_input_injector_t *inj;
+    uint8_t index;
+  } rumble_slots[ZC_MAX_GAMEPADS];
 #ifdef _WIN32
   RECT mon_rect;
   bool have_mon;
@@ -705,6 +749,12 @@ struct zc_input_injector_s {
   pfn_vigem_target_add_t p_vigem_target_add;
   pfn_vigem_target_remove_t p_vigem_target_remove;
   pfn_vigem_target_x360_update_t p_vigem_target_x360_update;
+  pfn_vigem_target_x360_register_notification_t p_vigem_x360_reg_notify;
+  pfn_vigem_target_x360_unregister_notification_t p_vigem_x360_unreg_notify;
+  pfn_create_synth_ptr_t p_create_synth_ptr;
+  pfn_inject_synth_ptr_t p_inject_synth_ptr;
+  pfn_destroy_synth_ptr_t p_destroy_synth_ptr;
+  HANDLE synth_pen;
   bool vigem_warned;
 #else
   void *x11_lib;
@@ -724,6 +774,80 @@ struct zc_input_injector_s {
   bool uinput_warned;
 #endif
 };
+
+#define ZC_MAX_ACTIVE_INJECTORS 4U
+
+static zc_input_injector_t *g_active_injectors[ZC_MAX_ACTIVE_INJECTORS];
+static bool g_inj_atexit_registered = false;
+
+#ifdef _WIN32
+static INIT_ONCE g_inj_reg_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_inj_reg_cs;
+
+static BOOL CALLBACK inj_reg_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+  (void)once;
+  (void)param;
+  (void)ctx;
+  InitializeCriticalSection(&g_inj_reg_cs);
+  return TRUE;
+}
+
+static void inj_reg_lock(void) {
+  InitOnceExecuteOnce(&g_inj_reg_once, inj_reg_init_cb, NULL, NULL);
+  EnterCriticalSection(&g_inj_reg_cs);
+}
+
+static void inj_reg_unlock(void) {
+  LeaveCriticalSection(&g_inj_reg_cs);
+}
+#else
+static pthread_mutex_t g_inj_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void inj_reg_lock(void) {
+  pthread_mutex_lock(&g_inj_reg_mu);
+}
+
+static void inj_reg_unlock(void) {
+  pthread_mutex_unlock(&g_inj_reg_mu);
+}
+#endif
+
+static void inj_atexit_cleanup(void) {
+  inj_reg_lock();
+  for (size_t i = 0U; i < ZC_MAX_ACTIVE_INJECTORS; ++i) {
+    if (g_active_injectors[i]) {
+      zc_input_injector_release_all(g_active_injectors[i]);
+      g_active_injectors[i] = NULL;
+    }
+  }
+  inj_reg_unlock();
+}
+
+static void inj_reg_add(zc_input_injector_t *inj) {
+  if (!inj) return;
+  inj_reg_lock();
+  if (!g_inj_atexit_registered) {
+    if (atexit(inj_atexit_cleanup) == 0) g_inj_atexit_registered = true;
+  }
+  for (size_t i = 0U; i < ZC_MAX_ACTIVE_INJECTORS; ++i) {
+    if (g_active_injectors[i] == NULL) {
+      g_active_injectors[i] = inj;
+      break;
+    }
+  }
+  inj_reg_unlock();
+}
+
+static void inj_reg_remove(zc_input_injector_t *inj) {
+  if (!inj) return;
+  inj_reg_lock();
+  for (size_t i = 0U; i < ZC_MAX_ACTIVE_INJECTORS; ++i) {
+    if (g_active_injectors[i] == inj) {
+      g_active_injectors[i] = NULL;
+    }
+  }
+  inj_reg_unlock();
+}
 
 zc_input_injector_t *zc_input_injector_create(uint32_t display_idx,
                                               bool enable_kb_mouse,
@@ -767,6 +891,12 @@ zc_input_injector_t *zc_input_injector_create(uint32_t display_idx,
           (pfn_vigem_target_remove_t)(void *)GetProcAddress(dll, "vigem_target_remove");
       inj->p_vigem_target_x360_update =
           (pfn_vigem_target_x360_update_t)(void *)GetProcAddress(dll, "vigem_target_x360_update");
+      inj->p_vigem_x360_reg_notify =
+          (pfn_vigem_target_x360_register_notification_t)(void *)GetProcAddress(
+              dll, "vigem_target_x360_register_notification");
+      inj->p_vigem_x360_unreg_notify =
+          (pfn_vigem_target_x360_unregister_notification_t)(void *)GetProcAddress(
+              dll, "vigem_target_x360_unregister_notification");
       if (p_alloc && p_conn && inj->p_vigem_free && inj->p_vigem_disconnect &&
           inj->p_vigem_target_x360_alloc && inj->p_vigem_target_free &&
           inj->p_vigem_target_add && inj->p_vigem_target_remove &&
@@ -787,6 +917,17 @@ zc_input_injector_t *zc_input_injector_create(uint32_t display_idx,
     if (!inj->vigem_client) {
       fprintf(stderr, "[PERIPH] ViGEmClient.dll not found — virtual Xbox 360 gamepad injection disabled (optional driver).\n");
       inj->vigem_warned = true;
+    }
+  }
+  {
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (u32) {
+      inj->p_create_synth_ptr =
+          (pfn_create_synth_ptr_t)(void *)GetProcAddress(u32, "CreateSyntheticPointerDevice");
+      inj->p_inject_synth_ptr =
+          (pfn_inject_synth_ptr_t)(void *)GetProcAddress(u32, "InjectSyntheticPointerInput");
+      inj->p_destroy_synth_ptr =
+          (pfn_destroy_synth_ptr_t)(void *)GetProcAddress(u32, "DestroySyntheticPointerDevice");
     }
   }
 #else
@@ -888,6 +1029,7 @@ zc_input_injector_t *zc_input_injector_create(uint32_t display_idx,
     }
   }
 #endif
+  inj_reg_add(inj);
   return inj;
 }
 
@@ -978,10 +1120,19 @@ void zc_input_injector_set_display(zc_input_injector_t *inj, uint32_t display_id
 
 void zc_input_injector_destroy(zc_input_injector_t *inj) {
   if (!inj) return;
+  inj_reg_remove(inj);
+  zc_input_injector_release_all(inj);
 #ifdef _WIN32
+  if (inj->synth_pen && inj->p_destroy_synth_ptr) {
+    inj->p_destroy_synth_ptr(inj->synth_pen);
+    inj->synth_pen = NULL;
+  }
   if (inj->vigem_client) {
     for (size_t i = 0; i < ZC_MAX_GAMEPADS; ++i) {
       if (inj->vigem_pad[i]) {
+        if (inj->p_vigem_x360_unreg_notify) {
+          inj->p_vigem_x360_unreg_notify(inj->vigem_pad[i]);
+        }
         inj->p_vigem_target_remove(inj->vigem_client, inj->vigem_pad[i]);
         inj->p_vigem_target_free(inj->vigem_pad[i]);
         inj->vigem_pad[i] = NULL;
@@ -1015,21 +1166,390 @@ void zc_input_injector_destroy(zc_input_injector_t *inj) {
   free(inj);
 }
 
+static int injector_emit_key(zc_input_injector_t *inj, uint16_t code, bool ext,
+                             bool down, uint32_t seq) {
+  if (inj->dry_run_cb) {
+    zc_input_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = ZC_INPUT_KEY;
+    ev.flags = (uint8_t)((down ? ZC_INPUT_FLAG_DOWN : 0U) |
+                         (ext ? ZC_INPUT_FLAG_EXTENDED : 0U));
+    ev.code = code;
+    ev.seq = seq;
+    inj->dry_run_cb(&ev, inj->dry_run_ud);
+    return 0;
+  }
+#ifdef _WIN32
+  (void)seq;
+  INPUT in;
+  memset(&in, 0, sizeof(in));
+  in.type = INPUT_KEYBOARD;
+  if (code == 0x45U && !ext) {
+    /* VK_PAUSE uses virtual key (wScan = 0); NumLock uses 0x45 + EXTENDEDKEY below */
+    in.ki.wVk = VK_PAUSE;
+    in.ki.wScan = 0;
+    in.ki.dwFlags = down ? 0U : KEYEVENTF_KEYUP;
+  } else {
+    in.ki.wScan = code;
+    in.ki.dwFlags = KEYEVENTF_SCANCODE;
+    if (ext) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    if (!down) in.ki.dwFlags |= KEYEVENTF_KEYUP;
+  }
+  in.ki.dwExtraInfo = (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG;
+  SendInput(1, &in, sizeof(in));
+  return 0;
+#else
+  (void)seq;
+  if (!inj->dpy) return -1;
+  g_periph_x11_err = 0;
+  uint16_t evdev = 0;
+  if (!zc_scancode_set1_to_evdev(code, ext, &evdev)) {
+    return -1;
+  }
+  unsigned int kc = (unsigned int)evdev + 8U;
+  inj->p_XTestFakeKeyEvent(inj->dpy, kc, down ? 1 : 0, 0UL);
+  inj->p_XFlush(inj->dpy);
+  return 0;
+#endif
+}
+
+static int injector_emit_mouse_btn(zc_input_injector_t *inj, uint16_t btn,
+                                   bool down, uint32_t seq) {
+  if (inj->dry_run_cb) {
+    zc_input_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = ZC_INPUT_MOUSE_BTN;
+    ev.flags = (uint8_t)(down ? ZC_INPUT_FLAG_DOWN : 0U);
+    ev.code = btn;
+    ev.seq = seq;
+    inj->dry_run_cb(&ev, inj->dry_run_ud);
+    return 0;
+  }
+#ifdef _WIN32
+  (void)seq;
+  INPUT in;
+  memset(&in, 0, sizeof(in));
+  in.type = INPUT_MOUSE;
+  switch (btn) {
+    case ZC_MOUSE_BTN_LEFT:
+      in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+      break;
+    case ZC_MOUSE_BTN_RIGHT:
+      in.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+      break;
+    case ZC_MOUSE_BTN_MIDDLE:
+      in.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+      break;
+    case ZC_MOUSE_BTN_X1:
+      in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+      in.mi.mouseData = XBUTTON1;
+      break;
+    case ZC_MOUSE_BTN_X2:
+      in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+      in.mi.mouseData = XBUTTON2;
+      break;
+    default:
+      return -1;
+  }
+  in.mi.dwExtraInfo = (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG;
+  SendInput(1, &in, sizeof(in));
+  return 0;
+#else
+  (void)seq;
+  if (!inj->dpy) return -1;
+  g_periph_x11_err = 0;
+  unsigned int xbtn = 1;
+  switch (btn) {
+    case ZC_MOUSE_BTN_LEFT: xbtn = 1; break;
+    case ZC_MOUSE_BTN_MIDDLE: xbtn = 2; break;
+    case ZC_MOUSE_BTN_RIGHT: xbtn = 3; break;
+    case ZC_MOUSE_BTN_X1: xbtn = 8; break;
+    case ZC_MOUSE_BTN_X2: xbtn = 9; break;
+    default: return -1;
+  }
+  inj->p_XTestFakeButtonEvent(inj->dpy, xbtn, down ? 1 : 0, 0UL);
+  inj->p_XFlush(inj->dpy);
+  return 0;
+#endif
+}
+
+static bool injector_is_discrete_kind(uint8_t kind) {
+  return kind == ZC_INPUT_KEY || kind == ZC_INPUT_MOUSE_BTN ||
+         kind == ZC_INPUT_RELEASE_ALL || kind == ZC_INPUT_KEY_SYNC;
+}
+
+void zc_input_injector_release_all(zc_input_injector_t *inj) {
+  if (!inj || !inj->enable_kb_mouse) return;
+  for (size_t byte_i = 0U; byte_i < 32U; ++byte_i) {
+    uint8_t b = inj->key_down_std[byte_i];
+    if (b == 0U) continue;
+    for (uint8_t bit = 0U; bit < 8U; ++bit) {
+      if ((b & (uint8_t)(1U << bit)) == 0U) continue;
+      uint16_t code = (uint16_t)(byte_i * 8U + bit);
+      if (code == 0U) continue;
+      inj->key_down_std[byte_i] &= (uint8_t)~(1U << bit);
+      (void)injector_emit_key(inj, code, false, false, 0U);
+    }
+  }
+  for (size_t byte_i = 0U; byte_i < 32U; ++byte_i) {
+    uint8_t b = inj->key_down_ext[byte_i];
+    if (b == 0U) continue;
+    for (uint8_t bit = 0U; bit < 8U; ++bit) {
+      if ((b & (uint8_t)(1U << bit)) == 0U) continue;
+      uint16_t code = (uint16_t)(byte_i * 8U + bit);
+      if (code == 0U) continue;
+      inj->key_down_ext[byte_i] &= (uint8_t)~(1U << bit);
+      (void)injector_emit_key(inj, code, true, false, 0U);
+    }
+  }
+  for (uint16_t btn = ZC_MOUSE_BTN_LEFT; btn <= ZC_MOUSE_BTN_X2; ++btn) {
+    uint8_t bit = (uint8_t)(1U << btn);
+    if ((inj->mouse_btn_mask & bit) != 0U) {
+      inj->mouse_btn_mask &= (uint8_t)~bit;
+      (void)injector_emit_mouse_btn(inj, btn, false, 0U);
+    }
+  }
+  memset(inj->key_down_std, 0, sizeof(inj->key_down_std));
+  memset(inj->key_down_ext, 0, sizeof(inj->key_down_ext));
+  inj->mouse_btn_mask = 0U;
+  inj->have_discrete_seq = false;
+  inj->last_discrete_seq = 0U;
+}
+
+size_t zc_input_injector_active_key_count(const zc_input_injector_t *inj) {
+  if (!inj) return 0U;
+  size_t total = 0U;
+  for (size_t i = 0U; i < 32U; ++i) {
+    uint8_t s = inj->key_down_std[i];
+    uint8_t e = inj->key_down_ext[i];
+    for (uint8_t b = 0U; b < 8U; ++b) {
+      total += (size_t)((s >> b) & 1U);
+      total += (size_t)((e >> b) & 1U);
+    }
+  }
+  return total;
+}
+
+void zc_input_injector_set_dry_run(zc_input_injector_t *inj,
+                                   zc_input_dry_run_cb_t cb,
+                                   void *userdata) {
+  if (!inj) return;
+  inj->dry_run_cb = cb;
+  inj->dry_run_ud = userdata;
+}
+
+void zc_input_injector_set_rumble_cb(zc_input_injector_t *inj,
+                                     zc_rumble_cb_t cb,
+                                     void *userdata) {
+  if (!inj) return;
+  inj->rumble_cb = cb;
+  inj->rumble_ud = userdata;
+  for (uint8_t i = 0U; i < ZC_MAX_GAMEPADS; ++i) {
+    inj->rumble_slots[i].inj = inj;
+    inj->rumble_slots[i].index = i;
+  }
+}
+
+#ifdef _WIN32
+static VOID CALLBACK zc_vigem_x360_notify_cb(PVIGEM_CLIENT cli, PVIGEM_TARGET tgt,
+                                             UCHAR large_motor, UCHAR small_motor,
+                                             UCHAR led, LPVOID ud) {
+  (void)cli;
+  (void)tgt;
+  (void)led;
+  struct {
+    zc_input_injector_t *inj;
+    uint8_t index;
+  } *slot = ud;
+  if (!slot || !slot->inj || !slot->inj->rumble_cb) return;
+  zc_rumble_event_t ev;
+  ev.index = slot->index;
+  ev.left_motor = (uint8_t)large_motor;
+  ev.right_motor = (uint8_t)small_motor;
+  ev.reserved = 0U;
+  slot->inj->rumble_cb(&ev, slot->inj->rumble_ud);
+}
+#endif
+
 int zc_input_injector_apply_input(zc_input_injector_t *inj, const zc_input_event_t *ev) {
   if (!inj || !ev || !inj->enable_kb_mouse) return -1;
 
-#ifdef _WIN32
-  INPUT in;
-  memset(&in, 0, sizeof(in));
+  bool is_discrete = injector_is_discrete_kind(ev->kind);
+  if (is_discrete && ev->seq != 0U && inj->have_discrete_seq) {
+    if ((int32_t)(ev->seq - inj->last_discrete_seq) <= 0) {
+      return 0; /* Stale or duplicate out-of-order discrete packet */
+    }
+  }
+
   if (ev->kind == ZC_INPUT_KEY) {
-    in.type = INPUT_KEYBOARD;
-    in.ki.wScan = ev->code;
-    in.ki.dwFlags = KEYEVENTF_SCANCODE;
-    if (ev->flags & ZC_INPUT_FLAG_EXTENDED) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-    if (!(ev->flags & ZC_INPUT_FLAG_DOWN)) in.ki.dwFlags |= KEYEVENTF_KEYUP;
-    SendInput(1, &in, sizeof(in));
+    if (ev->code == 0U || ev->code > 0xFFU) return -1;
+    if (ev->seq != 0U) {
+      inj->last_discrete_seq = ev->seq;
+      inj->have_discrete_seq = true;
+    }
+    bool down = (ev->flags & ZC_INPUT_FLAG_DOWN) != 0U;
+    bool ext = (ev->flags & ZC_INPUT_FLAG_EXTENDED) != 0U;
+    uint8_t sc = (uint8_t)ev->code;
+    uint8_t *bits = ext ? inj->key_down_ext : inj->key_down_std;
+    uint8_t mask = (uint8_t)(1U << (sc & 7U));
+    bool was_down = (bits[sc >> 3] & mask) != 0U;
+    if (down == was_down) return 0; /* Deduplicate repeat DOWN and orphan UP */
+    if (down) bits[sc >> 3] |= mask;
+    else bits[sc >> 3] &= (uint8_t)~mask;
+    int rc = injector_emit_key(inj, ev->code, ext, down, ev->seq);
+    if (rc != 0 && down) {
+      bits[sc >> 3] &= (uint8_t)~mask;
+    }
+    return rc;
+  }
+
+  if (ev->kind == ZC_INPUT_MOUSE_BTN) {
+    if (ev->code < ZC_MOUSE_BTN_LEFT || ev->code > ZC_MOUSE_BTN_X2) return -1;
+    if (ev->seq != 0U) {
+      inj->last_discrete_seq = ev->seq;
+      inj->have_discrete_seq = true;
+    }
+    bool down = (ev->flags & ZC_INPUT_FLAG_DOWN) != 0U;
+    uint8_t bit = (uint8_t)(1U << ev->code);
+    bool was_down = (inj->mouse_btn_mask & bit) != 0U;
+    if (down == was_down) return 0;
+    if (down) inj->mouse_btn_mask |= bit;
+    else inj->mouse_btn_mask &= (uint8_t)~bit;
+    int rc = injector_emit_mouse_btn(inj, ev->code, down, ev->seq);
+    if (rc != 0 && down) {
+      inj->mouse_btn_mask &= (uint8_t)~bit;
+    }
+    return rc;
+  }
+
+  if (ev->kind == ZC_INPUT_RELEASE_ALL) {
+    uint32_t seq = ev->seq;
+    zc_input_injector_release_all(inj);
+    if (seq != 0U) {
+      inj->last_discrete_seq = seq;
+      inj->have_discrete_seq = true;
+    }
     return 0;
   }
+
+  if (ev->kind == ZC_INPUT_KEY_SYNC) {
+    static const struct {
+      uint32_t mod_bit;
+      uint16_t code;
+      bool ext;
+    } k_mod_map[8] = {
+      {ZC_MOD_LCTRL,  0x1DU, false},
+      {ZC_MOD_RCTRL,  0x1DU, true},
+      {ZC_MOD_LSHIFT, 0x2AU, false},
+      {ZC_MOD_RSHIFT, 0x36U, false},
+      {ZC_MOD_LALT,   0x38U, false},
+      {ZC_MOD_RALT,   0x38U, true},
+      {ZC_MOD_LWIN,   0x5BU, true},
+      {ZC_MOD_RWIN,   0x5CU, true}
+    };
+    if (ev->seq != 0U) {
+      inj->last_discrete_seq = ev->seq;
+      inj->have_discrete_seq = true;
+    }
+    uint32_t client_mods = (uint32_t)ev->x;
+    for (size_t i = 0U; i < 8U; ++i) {
+      uint8_t sc = (uint8_t)k_mod_map[i].code;
+      uint8_t *bits = k_mod_map[i].ext ? inj->key_down_ext : inj->key_down_std;
+      uint8_t mask = (uint8_t)(1U << (sc & 7U));
+      bool host_down = (bits[sc >> 3] & mask) != 0U;
+      bool client_down = (client_mods & k_mod_map[i].mod_bit) != 0U;
+      if (host_down && !client_down) {
+        bits[sc >> 3] &= (uint8_t)~mask;
+        (void)injector_emit_key(inj, k_mod_map[i].code, k_mod_map[i].ext, false, ev->seq);
+      }
+    }
+    return 0;
+  }
+
+  if (inj->dry_run_cb) {
+    if (ev->kind == ZC_INPUT_MOUSE_ABS || ev->kind == ZC_INPUT_MOUSE_REL ||
+        ev->kind == ZC_INPUT_MOUSE_WHEEL || ev->kind == ZC_INPUT_UNICODE ||
+        ev->kind == ZC_INPUT_PEN) {
+      inj->dry_run_cb(ev, inj->dry_run_ud);
+      return 0;
+    }
+    return -1;
+  }
+
+#ifdef _WIN32
+  if (ev->kind == ZC_INPUT_UNICODE) {
+    uint32_t cp = (uint32_t)ev->x;
+    if (cp == 0U || cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) return -1;
+    wchar_t units[2];
+    size_t n_units = 0U;
+    if (cp <= 0xFFFFU) {
+      units[n_units++] = (wchar_t)cp;
+    } else {
+      uint32_t v = cp - 0x10000U;
+      units[n_units++] = (wchar_t)(0xD800U + (v >> 10));
+      units[n_units++] = (wchar_t)(0xDC00U + (v & 0x3FFU));
+    }
+    INPUT kbs[4];
+    memset(kbs, 0, sizeof(kbs));
+    size_t n_in = 0U;
+    for (size_t u = 0U; u < n_units; ++u) {
+      kbs[n_in].type = INPUT_KEYBOARD;
+      kbs[n_in].ki.wScan = (WORD)units[u];
+      kbs[n_in].ki.dwFlags = KEYEVENTF_UNICODE;
+      kbs[n_in].ki.dwExtraInfo = (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG;
+      n_in++;
+      kbs[n_in].type = INPUT_KEYBOARD;
+      kbs[n_in].ki.wScan = (WORD)units[u];
+      kbs[n_in].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+      kbs[n_in].ki.dwExtraInfo = (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG;
+      n_in++;
+    }
+    SendInput((UINT)n_in, kbs, sizeof(INPUT));
+    return 0;
+  }
+  if (ev->kind == ZC_INPUT_PEN) {
+    int32_t nx = ev->x < 0 ? 0 : (ev->x > 65535 ? 65535 : ev->x);
+    int32_t ny = ev->y < 0 ? 0 : (ev->y > 65535 ? 65535 : ev->y);
+    int px = nx, py = ny;
+    if (inj->have_mon) {
+      int mw = inj->mon_rect.right - inj->mon_rect.left;
+      int mh = inj->mon_rect.bottom - inj->mon_rect.top;
+      px = inj->mon_rect.left + (int)(((int64_t)nx * (mw > 1 ? mw - 1 : 0)) / 65535);
+      py = inj->mon_rect.top + (int)(((int64_t)ny * (mh > 1 ? mh - 1 : 0)) / 65535);
+    }
+    if (!inj->synth_pen && inj->p_create_synth_ptr) {
+      inj->synth_pen = inj->p_create_synth_ptr(PT_PEN, 1UL, POINTER_FEEDBACK_DEFAULT);
+    }
+    if (inj->synth_pen && inj->p_inject_synth_ptr) {
+      POINTER_TYPE_INFO pti;
+      memset(&pti, 0, sizeof(pti));
+      pti.type = PT_PEN;
+      pti.penInfo.pointerInfo.pointerType = PT_PEN;
+      pti.penInfo.pointerInfo.pointerId = 0U;
+      pti.penInfo.pointerInfo.ptPixelLocation.x = px;
+      pti.penInfo.pointerInfo.ptPixelLocation.y = py;
+      POINTER_FLAGS pf = POINTER_FLAG_NONE;
+      if (ev->flags & ZC_PEN_FLAG_IN_RANGE) pf |= POINTER_FLAG_INRANGE;
+      if (ev->flags & ZC_PEN_FLAG_IN_CONTACT) pf |= POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+      else pf |= POINTER_FLAG_UPDATE;
+      pti.penInfo.pointerInfo.pointerFlags = pf | POINTER_FLAG_PRIMARY;
+      pti.penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+      pti.penInfo.pressure = (ev->code <= 1024U) ? ev->code : 1024U;
+      if (ev->flags & ZC_PEN_FLAG_BARREL) pti.penInfo.penFlags |= PEN_FLAG_BARREL;
+      if (ev->flags & ZC_PEN_FLAG_ERASER) pti.penInfo.penFlags |= PEN_FLAG_ERASER;
+      pti.penInfo.tiltX = (INT32)(int16_t)(ev->seq >> 16);
+      pti.penInfo.tiltY = (INT32)(int16_t)(ev->seq & 0xFFFFU);
+      if (inj->p_inject_synth_ptr(inj->synth_pen, &pti, 1U)) {
+        return 0;
+      }
+    }
+    /* Graceful absolute mouse fallback */
+    zc_input_event_t mev = *ev;
+    mev.kind = ZC_INPUT_MOUSE_ABS;
+    return zc_input_injector_apply_input(inj, &mev);
+  }
+  INPUT in;
+  memset(&in, 0, sizeof(in));
   in.type = INPUT_MOUSE;
   if (ev->kind == ZC_INPUT_MOUSE_ABS) {
     int32_t nx = ev->x < 0 ? 0 : (ev->x > 65535 ? 65535 : ev->x);
@@ -1051,6 +1571,7 @@ int zc_input_injector_apply_input(zc_input_injector_t *inj, const zc_input_event
       in.mi.dy = ny;
       in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
     }
+    in.mi.dwExtraInfo = (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG;
     SendInput(1, &in, sizeof(in));
     return 0;
   }
@@ -1058,32 +1579,7 @@ int zc_input_injector_apply_input(zc_input_injector_t *inj, const zc_input_event
     in.mi.dx = (LONG)ev->x;
     in.mi.dy = (LONG)ev->y;
     in.mi.dwFlags = MOUSEEVENTF_MOVE;
-    SendInput(1, &in, sizeof(in));
-    return 0;
-  }
-  if (ev->kind == ZC_INPUT_MOUSE_BTN) {
-    bool down = (ev->flags & ZC_INPUT_FLAG_DOWN) != 0U;
-    switch (ev->code) {
-      case ZC_MOUSE_BTN_LEFT:
-        in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-        break;
-      case ZC_MOUSE_BTN_RIGHT:
-        in.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-        break;
-      case ZC_MOUSE_BTN_MIDDLE:
-        in.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
-        break;
-      case ZC_MOUSE_BTN_X1:
-        in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
-        in.mi.mouseData = XBUTTON1;
-        break;
-      case ZC_MOUSE_BTN_X2:
-        in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
-        in.mi.mouseData = XBUTTON2;
-        break;
-      default:
-        return -1;
-    }
+    in.mi.dwExtraInfo = (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG;
     SendInput(1, &in, sizeof(in));
     return 0;
   }
@@ -1095,6 +1591,7 @@ int zc_input_injector_apply_input(zc_input_injector_t *inj, const zc_input_event
       in.mi.dwFlags = MOUSEEVENTF_WHEEL;
       in.mi.mouseData = (DWORD)ev->y;
     }
+    in.mi.dwExtraInfo = (ULONG_PTR)ZC_INPUT_EXTRA_INFO_TAG;
     SendInput(1, &in, sizeof(in));
     return 0;
   }
@@ -1102,18 +1599,6 @@ int zc_input_injector_apply_input(zc_input_injector_t *inj, const zc_input_event
 #else
   if (!inj->dpy) return -1;
   g_periph_x11_err = 0;
-  if (ev->kind == ZC_INPUT_KEY) {
-    uint16_t evdev = 0;
-    if (!zc_scancode_set1_to_evdev(ev->code,
-                                   (ev->flags & ZC_INPUT_FLAG_EXTENDED) != 0U,
-                                   &evdev)) {
-      return -1;
-    }
-    unsigned int kc = (unsigned int)evdev + 8U;
-    inj->p_XTestFakeKeyEvent(inj->dpy, kc, (ev->flags & ZC_INPUT_FLAG_DOWN) ? 1 : 0, 0UL);
-    inj->p_XFlush(inj->dpy);
-    return 0;
-  }
   if (ev->kind == ZC_INPUT_MOUSE_ABS) {
     int32_t nx = ev->x < 0 ? 0 : (ev->x > 65535 ? 65535 : ev->x);
     int32_t ny = ev->y < 0 ? 0 : (ev->y > 65535 ? 65535 : ev->y);
@@ -1125,21 +1610,6 @@ int zc_input_injector_apply_input(zc_input_injector_t *inj, const zc_input_event
   }
   if (ev->kind == ZC_INPUT_MOUSE_REL) {
     inj->p_XTestFakeRelativeMotionEvent(inj->dpy, (int)ev->x, (int)ev->y, 0UL);
-    inj->p_XFlush(inj->dpy);
-    return 0;
-  }
-  if (ev->kind == ZC_INPUT_MOUSE_BTN) {
-    unsigned int xbtn = 1;
-    switch (ev->code) {
-      case ZC_MOUSE_BTN_LEFT: xbtn = 1; break;
-      case ZC_MOUSE_BTN_MIDDLE: xbtn = 2; break;
-      case ZC_MOUSE_BTN_RIGHT: xbtn = 3; break;
-      case ZC_MOUSE_BTN_X1: xbtn = 8; break;
-      case ZC_MOUSE_BTN_X2: xbtn = 9; break;
-      default: return -1;
-    }
-    inj->p_XTestFakeButtonEvent(inj->dpy, xbtn,
-                                (ev->flags & ZC_INPUT_FLAG_DOWN) ? 1 : 0, 0UL);
     inj->p_XFlush(inj->dpy);
     return 0;
   }
@@ -1220,6 +1690,9 @@ int zc_input_injector_apply_gamepad(zc_input_injector_t *inj, const zc_gamepad_s
   uint8_t idx = gp->index;
   if (!gp->connected) {
     if (inj->vigem_pad[idx]) {
+      if (inj->p_vigem_x360_unreg_notify) {
+        inj->p_vigem_x360_unreg_notify(inj->vigem_pad[idx]);
+      }
       inj->p_vigem_target_remove(inj->vigem_client, inj->vigem_pad[idx]);
       inj->p_vigem_target_free(inj->vigem_pad[idx]);
       inj->vigem_pad[idx] = NULL;
@@ -1235,6 +1708,13 @@ int zc_input_injector_apply_gamepad(zc_input_injector_t *inj, const zc_gamepad_s
       return -1;
     }
     inj->vigem_pad[idx] = tgt;
+    if (inj->p_vigem_x360_reg_notify) {
+      inj->rumble_slots[idx].inj = inj;
+      inj->rumble_slots[idx].index = idx;
+      (void)inj->p_vigem_x360_reg_notify(inj->vigem_client, tgt,
+                                         zc_vigem_x360_notify_cb,
+                                         &inj->rumble_slots[idx]);
+    }
   }
   zc_xusb_report_t rep;
   rep.wButtons = gp->buttons;
@@ -1306,6 +1786,7 @@ struct zc_gamepad_poller_s {
 #ifdef _WIN32
   HMODULE xinput_dll;
   pfn_xinput_get_state_t p_XInputGetState;
+  pfn_xinput_set_state_t p_XInputSetState;
 #elif defined(__linux__)
   int js_fd[ZC_MAX_GAMEPADS];
   zc_gamepad_state_t cur[ZC_MAX_GAMEPADS];
@@ -1325,6 +1806,8 @@ zc_gamepad_poller_t *zc_gamepad_poller_create(void) {
       if (fn) {
         p->xinput_dll = h;
         p->p_XInputGetState = fn;
+        p->p_XInputSetState =
+            (pfn_xinput_set_state_t)(void *)GetProcAddress(h, "XInputSetState");
         break;
       }
       FreeLibrary(h);
@@ -1466,6 +1949,24 @@ int zc_gamepad_poller_poll(zc_gamepad_poller_t *poller,
   return active;
 }
 
+int zc_gamepad_poller_set_rumble(zc_gamepad_poller_t *poller,
+                                 uint8_t index,
+                                 uint8_t left_motor,
+                                 uint8_t right_motor) {
+  if (!poller || index >= ZC_MAX_GAMEPADS) return -1;
+#ifdef _WIN32
+  if (!poller->p_XInputSetState) return -1;
+  XINPUT_VIBRATION vib;
+  vib.wLeftMotorSpeed = (WORD)((uint32_t)left_motor * 257U);
+  vib.wRightMotorSpeed = (WORD)((uint32_t)right_motor * 257U);
+  return (poller->p_XInputSetState(index, &vib) == ERROR_SUCCESS) ? 0 : -1;
+#else
+  (void)left_motor;
+  (void)right_motor;
+  return 0;
+#endif
+}
+
 /* =========================================================================
  * Bidirectional Audio Capture & Playback Engine
  * ========================================================================= */
@@ -1479,6 +1980,7 @@ struct zc_audio_engine_s {
   zc_audio_pkt_cb_t cb;
   void *userdata;
   zc_audio_ring_t *ring;
+  zc_aec_state_t *aec;
 #ifdef _WIN32
   volatile LONG stop_flag;
   HANDLE thread;
@@ -1560,83 +2062,6 @@ static DWORD WINAPI wasapi_capture_thread(LPVOID arg) {
   zc_audio_engine_t *e = (zc_audio_engine_t *)arg;
   CoInitializeEx(NULL, COINIT_MULTITHREADED);
 
-  IMMDeviceEnumerator *en = NULL;
-  if (FAILED(CoCreateInstance(&ZC_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                              &ZC_IID_IMMDeviceEnumerator, (void **)&en)) ||
-      !en) {
-    CoUninitialize();
-    return 0;
-  }
-  EDataFlow flow = e->loopback ? eRender : eCapture;
-  IMMDevice *dev = wasapi_pick_device(en, flow, e->device_id);
-  IMMDeviceEnumerator_Release(en);
-  if (!dev) {
-    fprintf(stderr, "[AUDIO] No WASAPI %s device available.\n",
-            e->loopback ? "loopback" : "capture");
-    CoUninitialize();
-    return 0;
-  }
-
-  IAudioClient *cli = NULL;
-  if (FAILED(IMMDevice_Activate(dev, &ZC_IID_IAudioClient, CLSCTX_ALL, NULL,
-                                (void **)&cli)) ||
-      !cli) {
-    IMMDevice_Release(dev);
-    CoUninitialize();
-    return 0;
-  }
-  IMMDevice_Release(dev);
-
-  WAVEFORMATEX want;
-  memset(&want, 0, sizeof(want));
-  want.wFormatTag = WAVE_FORMAT_PCM;
-  want.nChannels = e->channels;
-  want.nSamplesPerSec = ZC_AUDIO_SAMPLE_RATE;
-  want.wBitsPerSample = 16;
-  want.nBlockAlign = (WORD)(want.nChannels * 2);
-  want.nAvgBytesPerSec = want.nSamplesPerSec * want.nBlockAlign;
-
-  DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-  if (e->loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-
-  REFERENCE_TIME dur = 200000; /* 20 ms */
-  WAVEFORMATEX *mix_fmt = NULL;
-  bool native_ok = SUCCEEDED(
-      IAudioClient_Initialize(cli, AUDCLNT_SHAREMODE_SHARED, flags, dur, 0, &want, NULL));
-  if (!native_ok) {
-    /* Fallback to shared mix format without AUTOCONVERTPCM */
-    if (FAILED(IAudioClient_GetMixFormat(cli, &mix_fmt)) || !mix_fmt) {
-      IAudioClient_Release(cli);
-      CoUninitialize();
-      return 0;
-    }
-    DWORD fb_flags = e->loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0U;
-    if (FAILED(IAudioClient_Initialize(cli, AUDCLNT_SHAREMODE_SHARED, fb_flags, dur, 0,
-                                       mix_fmt, NULL))) {
-      CoTaskMemFree(mix_fmt);
-      IAudioClient_Release(cli);
-      CoUninitialize();
-      return 0;
-    }
-  }
-
-  IAudioCaptureClient *cap = NULL;
-  if (FAILED(IAudioClient_GetService(cli, &ZC_IID_IAudioCaptureClient, (void **)&cap)) ||
-      !cap) {
-    if (mix_fmt) CoTaskMemFree(mix_fmt);
-    IAudioClient_Release(cli);
-    CoUninitialize();
-    return 0;
-  }
-
-  if (FAILED(IAudioClient_Start(cli))) {
-    IAudioCaptureClient_Release(cap);
-    if (mix_fmt) CoTaskMemFree(mix_fmt);
-    IAudioClient_Release(cli);
-    CoUninitialize();
-    return 0;
-  }
-
   int16_t accum[ZC_AUDIO_FRAME_SAMPLES * 2U];
   size_t accum_frames = 0;
   uint32_t seq = 0;
@@ -1645,73 +2070,154 @@ static DWORD WINAPI wasapi_capture_thread(LPVOID arg) {
   uint8_t pkt[ZC_AUDIO_MAX_PKT_SIZE];
 
   while (!aud_should_stop(e)) {
-    UINT32 pkt_frames = 0;
-    if (FAILED(IAudioCaptureClient_GetNextPacketSize(cap, &pkt_frames))) break;
-    if (pkt_frames == 0U) {
-      Sleep(2);
+    IMMDeviceEnumerator *en = NULL;
+    if (FAILED(CoCreateInstance(&ZC_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                &ZC_IID_IMMDeviceEnumerator, (void **)&en)) ||
+        !en) {
+      Sleep(250);
       continue;
     }
-    while (pkt_frames > 0U && !aud_should_stop(e)) {
-      BYTE *data = NULL;
-      UINT32 num_frames = 0;
-      DWORD cflags = 0;
-      if (FAILED(IAudioCaptureClient_GetBuffer(cap, &data, &num_frames, &cflags,
-                                               NULL, NULL))) {
-        break;
-      }
-      uint32_t in_ch = mix_fmt ? mix_fmt->nChannels : e->channels;
-      uint32_t in_rate = mix_fmt ? mix_fmt->nSamplesPerSec : ZC_AUDIO_SAMPLE_RATE;
-      bool is_flt = mix_fmt ? wasapi_format_is_float(mix_fmt) : false;
-      bool silent = ((cflags & AUDCLNT_BUFFERFLAGS_SILENT) != 0U) || !data;
+    EDataFlow flow = e->loopback ? eRender : eCapture;
+    IMMDevice *dev = wasapi_pick_device(en, flow, e->device_id);
+    IMMDeviceEnumerator_Release(en);
+    if (!dev) {
+      Sleep(250);
+      continue;
+    }
 
-      uint32_t out_frames_est =
-          (in_rate == ZC_AUDIO_SAMPLE_RATE)
-              ? num_frames
-              : (uint32_t)(((uint64_t)num_frames * ZC_AUDIO_SAMPLE_RATE) / in_rate);
-      for (uint32_t i = 0; i < out_frames_est; ++i) {
-        uint32_t si = (in_rate == ZC_AUDIO_SAMPLE_RATE)
-                          ? i
-                          : (uint32_t)(((uint64_t)i * in_rate) / ZC_AUDIO_SAMPLE_RATE);
-        if (si >= num_frames) si = num_frames - 1U;
-        for (uint8_t c = 0; c < e->channels; ++c) {
-          int16_t s = 0;
-          if (!silent) {
-            uint32_t sc = (c < in_ch) ? c : 0U;
-            if (!mix_fmt) {
-              s = ((const int16_t *)data)[si * in_ch + sc];
-            } else if (is_flt) {
-              float fv = ((const float *)data)[si * in_ch + sc];
-              if (fv > 1.0f) fv = 1.0f;
-              if (fv < -1.0f) fv = -1.0f;
-              s = (int16_t)(fv * 32767.0f);
-            } else if (mix_fmt->wBitsPerSample == 16) {
-              s = ((const int16_t *)data)[si * in_ch + sc];
-            } else if (mix_fmt->wBitsPerSample == 32) {
-              s = (int16_t)(((const int32_t *)data)[si * in_ch + sc] >> 16);
-            }
-          }
-          accum[accum_frames * e->channels + c] = s;
-        }
-        accum_frames++;
-        if (accum_frames == ZC_AUDIO_FRAME_SAMPLES) {
-          int plen = zc_audio_encode_packet(e->magic, seq++, e->channels,
-                                            ZC_AUDIO_FRAME_SAMPLES, accum, adpcm,
-                                            pkt, sizeof(pkt));
-          if (plen > 0 && e->cb) e->cb(pkt, (size_t)plen, e->userdata);
-          accum_frames = 0;
-        }
+    IAudioClient *cli = NULL;
+    if (FAILED(IMMDevice_Activate(dev, &ZC_IID_IAudioClient, CLSCTX_ALL, NULL,
+                                  (void **)&cli)) ||
+        !cli) {
+      IMMDevice_Release(dev);
+      Sleep(250);
+      continue;
+    }
+    IMMDevice_Release(dev);
+
+    WAVEFORMATEX want;
+    memset(&want, 0, sizeof(want));
+    want.wFormatTag = WAVE_FORMAT_PCM;
+    want.nChannels = e->channels;
+    want.nSamplesPerSec = ZC_AUDIO_SAMPLE_RATE;
+    want.wBitsPerSample = 16;
+    want.nBlockAlign = (WORD)(want.nChannels * 2);
+    want.nAvgBytesPerSec = want.nSamplesPerSec * want.nBlockAlign;
+
+    DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    if (e->loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+
+    REFERENCE_TIME dur = 200000; /* 20 ms */
+    WAVEFORMATEX *mix_fmt = NULL;
+    bool native_ok = SUCCEEDED(
+        IAudioClient_Initialize(cli, AUDCLNT_SHAREMODE_SHARED, flags, dur, 0, &want, NULL));
+    if (!native_ok) {
+      if (FAILED(IAudioClient_GetMixFormat(cli, &mix_fmt)) || !mix_fmt) {
+        IAudioClient_Release(cli);
+        Sleep(250);
+        continue;
       }
-      IAudioCaptureClient_ReleaseBuffer(cap, num_frames);
-      if (FAILED(IAudioCaptureClient_GetNextPacketSize(cap, &pkt_frames))) {
-        pkt_frames = 0;
+      DWORD fb_flags = e->loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0U;
+      if (FAILED(IAudioClient_Initialize(cli, AUDCLNT_SHAREMODE_SHARED, fb_flags, dur, 0,
+                                         mix_fmt, NULL))) {
+        CoTaskMemFree(mix_fmt);
+        IAudioClient_Release(cli);
+        Sleep(250);
+        continue;
       }
     }
+
+    IAudioCaptureClient *cap = NULL;
+    if (FAILED(IAudioClient_GetService(cli, &ZC_IID_IAudioCaptureClient, (void **)&cap)) ||
+        !cap) {
+      if (mix_fmt) CoTaskMemFree(mix_fmt);
+      IAudioClient_Release(cli);
+      Sleep(250);
+      continue;
+    }
+
+    if (FAILED(IAudioClient_Start(cli))) {
+      IAudioCaptureClient_Release(cap);
+      if (mix_fmt) CoTaskMemFree(mix_fmt);
+      IAudioClient_Release(cli);
+      Sleep(250);
+      continue;
+    }
+
+    while (!aud_should_stop(e)) {
+      UINT32 pkt_frames = 0;
+      if (FAILED(IAudioCaptureClient_GetNextPacketSize(cap, &pkt_frames))) break;
+      if (pkt_frames == 0U) {
+        Sleep(2);
+        continue;
+      }
+      while (pkt_frames > 0U && !aud_should_stop(e)) {
+        BYTE *data = NULL;
+        UINT32 num_frames = 0;
+        DWORD cflags = 0;
+        if (FAILED(IAudioCaptureClient_GetBuffer(cap, &data, &num_frames, &cflags,
+                                                 NULL, NULL))) {
+          break;
+        }
+        uint32_t in_ch = mix_fmt ? mix_fmt->nChannels : e->channels;
+        uint32_t in_rate = mix_fmt ? mix_fmt->nSamplesPerSec : ZC_AUDIO_SAMPLE_RATE;
+        bool is_flt = mix_fmt ? wasapi_format_is_float(mix_fmt) : false;
+        bool silent = ((cflags & AUDCLNT_BUFFERFLAGS_SILENT) != 0U) || !data;
+
+        uint32_t out_frames_est =
+            (in_rate == ZC_AUDIO_SAMPLE_RATE)
+                ? num_frames
+                : (uint32_t)(((uint64_t)num_frames * ZC_AUDIO_SAMPLE_RATE) / in_rate);
+        for (uint32_t i = 0; i < out_frames_est; ++i) {
+          uint32_t si = (in_rate == ZC_AUDIO_SAMPLE_RATE)
+                            ? i
+                            : (uint32_t)(((uint64_t)i * in_rate) / ZC_AUDIO_SAMPLE_RATE);
+          if (si >= num_frames) si = num_frames - 1U;
+          for (uint8_t c = 0; c < e->channels; ++c) {
+            int16_t s = 0;
+            if (!silent) {
+              uint32_t sc = (c < in_ch) ? c : 0U;
+              if (!mix_fmt) {
+                s = ((const int16_t *)data)[si * in_ch + sc];
+              } else if (is_flt) {
+                float fv = ((const float *)data)[si * in_ch + sc];
+                if (fv > 1.0f) fv = 1.0f;
+                if (fv < -1.0f) fv = -1.0f;
+                s = (int16_t)(fv * 32767.0f);
+              } else if (mix_fmt->wBitsPerSample == 16) {
+                s = ((const int16_t *)data)[si * in_ch + sc];
+              } else if (mix_fmt->wBitsPerSample == 32) {
+                s = (int16_t)(((const int32_t *)data)[si * in_ch + sc] >> 16);
+              }
+            }
+            accum[accum_frames * e->channels + c] = s;
+          }
+          accum_frames++;
+          if (accum_frames == ZC_AUDIO_FRAME_SAMPLES) {
+            if (!e->loopback && e->channels == 1U && e->aec && e->aec->enabled) {
+              zc_aec_process_mic_pcm(e->aec, accum, ZC_AUDIO_FRAME_SAMPLES);
+            }
+            int plen = zc_audio_encode_packet(e->magic, seq++, e->channels,
+                                              ZC_AUDIO_FRAME_SAMPLES, accum, adpcm,
+                                              pkt, sizeof(pkt));
+            if (plen > 0 && e->cb) e->cb(pkt, (size_t)plen, e->userdata);
+            accum_frames = 0;
+          }
+        }
+        IAudioCaptureClient_ReleaseBuffer(cap, num_frames);
+        if (FAILED(IAudioCaptureClient_GetNextPacketSize(cap, &pkt_frames))) {
+          pkt_frames = 0;
+        }
+      }
+    }
+
+    IAudioClient_Stop(cli);
+    IAudioCaptureClient_Release(cap);
+    if (mix_fmt) CoTaskMemFree(mix_fmt);
+    IAudioClient_Release(cli);
+    if (!aud_should_stop(e)) Sleep(250);
   }
 
-  IAudioClient_Stop(cli);
-  IAudioCaptureClient_Release(cap);
-  if (mix_fmt) CoTaskMemFree(mix_fmt);
-  IAudioClient_Release(cli);
   CoUninitialize();
   return 0;
 }
@@ -1720,105 +2226,110 @@ static DWORD WINAPI wasapi_playback_thread(LPVOID arg) {
   zc_audio_engine_t *e = (zc_audio_engine_t *)arg;
   CoInitializeEx(NULL, COINIT_MULTITHREADED);
 
-  IMMDeviceEnumerator *en = NULL;
-  if (FAILED(CoCreateInstance(&ZC_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                              &ZC_IID_IMMDeviceEnumerator, (void **)&en)) ||
-      !en) {
-    CoUninitialize();
-    return 0;
-  }
-  IMMDevice *dev = wasapi_pick_device(en, eRender, e->device_id);
-  IMMDeviceEnumerator_Release(en);
-  if (!dev) {
-    CoUninitialize();
-    return 0;
-  }
-
-  IAudioClient *cli = NULL;
-  if (FAILED(IMMDevice_Activate(dev, &ZC_IID_IAudioClient, CLSCTX_ALL, NULL,
-                                (void **)&cli)) ||
-      !cli) {
-    IMMDevice_Release(dev);
-    CoUninitialize();
-    return 0;
-  }
-  IMMDevice_Release(dev);
-
-  WAVEFORMATEX want;
-  memset(&want, 0, sizeof(want));
-  want.wFormatTag = WAVE_FORMAT_PCM;
-  want.nChannels = e->channels;
-  want.nSamplesPerSec = ZC_AUDIO_SAMPLE_RATE;
-  want.wBitsPerSample = 16;
-  want.nBlockAlign = (WORD)(want.nChannels * 2);
-  want.nAvgBytesPerSec = want.nSamplesPerSec * want.nBlockAlign;
-
-  REFERENCE_TIME dur = 400000; /* 40 ms shared buffer */
-  DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-  if (FAILED(IAudioClient_Initialize(cli, AUDCLNT_SHAREMODE_SHARED, flags, dur, 0, &want, NULL))) {
-    IAudioClient_Release(cli);
-    CoUninitialize();
-    return 0;
-  }
-
-  UINT32 buf_frames = 0;
-  IAudioClient_GetBufferSize(cli, &buf_frames);
-  IAudioRenderClient *ren = NULL;
-  if (FAILED(IAudioClient_GetService(cli, &ZC_IID_IAudioRenderClient, (void **)&ren)) ||
-      !ren) {
-    IAudioClient_Release(cli);
-    CoUninitialize();
-    return 0;
-  }
-
-  if (FAILED(IAudioClient_Start(cli))) {
-    IAudioRenderClient_Release(ren);
-    IAudioClient_Release(cli);
-    CoUninitialize();
-    return 0;
-  }
-
   int16_t tmp[ZC_AUDIO_FRAME_SAMPLES * 4U];
   const size_t max_ring_latency = (size_t)e->channels * ZC_AUDIO_FRAME_SAMPLES * 6U; /* 60ms cap */
+
   while (!aud_should_stop(e)) {
-    UINT32 padding = 0;
-    if (FAILED(IAudioClient_GetCurrentPadding(cli, &padding))) break;
-    UINT32 avail_frames = (buf_frames > padding) ? (buf_frames - padding) : 0U;
-    if (avail_frames < ZC_AUDIO_FRAME_SAMPLES / 2U) {
-      Sleep(2);
+    IMMDeviceEnumerator *en = NULL;
+    if (FAILED(CoCreateInstance(&ZC_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                &ZC_IID_IMMDeviceEnumerator, (void **)&en)) ||
+        !en) {
+      Sleep(250);
+      continue;
+    }
+    IMMDevice *dev = wasapi_pick_device(en, eRender, e->device_id);
+    IMMDeviceEnumerator_Release(en);
+    if (!dev) {
+      Sleep(250);
       continue;
     }
 
-    size_t ring_avail = zc_audio_ring_available(e->ring);
-    while (ring_avail > max_ring_latency) {
-      size_t drop = zc_audio_ring_pop(e->ring, tmp, (size_t)e->channels * ZC_AUDIO_FRAME_SAMPLES);
-      if (drop == 0U) break;
-      ring_avail = zc_audio_ring_available(e->ring);
-    }
-
-    UINT32 req = (avail_frames > ZC_AUDIO_FRAME_SAMPLES * 2U)
-                     ? (ZC_AUDIO_FRAME_SAMPLES * 2U)
-                     : avail_frames;
-    size_t can_frames = ring_avail / e->channels;
-    if (can_frames == 0U) {
-      Sleep(2);
+    IAudioClient *cli = NULL;
+    if (FAILED(IMMDevice_Activate(dev, &ZC_IID_IAudioClient, CLSCTX_ALL, NULL,
+                                  (void **)&cli)) ||
+        !cli) {
+      IMMDevice_Release(dev);
+      Sleep(250);
       continue;
     }
-    if (req > (UINT32)can_frames) req = (UINT32)can_frames;
+    IMMDevice_Release(dev);
 
-    BYTE *dst = NULL;
-    if (SUCCEEDED(IAudioRenderClient_GetBuffer(ren, req, &dst)) && dst) {
-      size_t got = zc_audio_ring_pop(e->ring, (int16_t *)dst, (size_t)req * e->channels);
-      if (got < (size_t)req * e->channels) {
-        memset(((int16_t *)dst) + got, 0, ((size_t)req * e->channels - got) * sizeof(int16_t));
+    WAVEFORMATEX want;
+    memset(&want, 0, sizeof(want));
+    want.wFormatTag = WAVE_FORMAT_PCM;
+    want.nChannels = e->channels;
+    want.nSamplesPerSec = ZC_AUDIO_SAMPLE_RATE;
+    want.wBitsPerSample = 16;
+    want.nBlockAlign = (WORD)(want.nChannels * 2);
+    want.nAvgBytesPerSec = want.nSamplesPerSec * want.nBlockAlign;
+
+    REFERENCE_TIME dur = 400000; /* 40 ms shared buffer */
+    DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    if (FAILED(IAudioClient_Initialize(cli, AUDCLNT_SHAREMODE_SHARED, flags, dur, 0, &want, NULL))) {
+      IAudioClient_Release(cli);
+      Sleep(250);
+      continue;
+    }
+
+    UINT32 buf_frames = 0;
+    IAudioClient_GetBufferSize(cli, &buf_frames);
+    IAudioRenderClient *ren = NULL;
+    if (FAILED(IAudioClient_GetService(cli, &ZC_IID_IAudioRenderClient, (void **)&ren)) ||
+        !ren) {
+      IAudioClient_Release(cli);
+      Sleep(250);
+      continue;
+    }
+
+    if (FAILED(IAudioClient_Start(cli))) {
+      IAudioRenderClient_Release(ren);
+      IAudioClient_Release(cli);
+      Sleep(250);
+      continue;
+    }
+
+    while (!aud_should_stop(e)) {
+      UINT32 padding = 0;
+      if (FAILED(IAudioClient_GetCurrentPadding(cli, &padding))) break;
+      UINT32 avail_frames = (buf_frames > padding) ? (buf_frames - padding) : 0U;
+      if (avail_frames < ZC_AUDIO_FRAME_SAMPLES / 2U) {
+        Sleep(2);
+        continue;
       }
-      IAudioRenderClient_ReleaseBuffer(ren, req, 0);
+
+      size_t ring_avail = zc_audio_ring_available(e->ring);
+      while (ring_avail > max_ring_latency) {
+        size_t drop = zc_audio_ring_pop(e->ring, tmp, (size_t)e->channels * ZC_AUDIO_FRAME_SAMPLES);
+        if (drop == 0U) break;
+        ring_avail = zc_audio_ring_available(e->ring);
+      }
+
+      UINT32 req = (avail_frames > ZC_AUDIO_FRAME_SAMPLES * 2U)
+                       ? (ZC_AUDIO_FRAME_SAMPLES * 2U)
+                       : avail_frames;
+      size_t can_frames = ring_avail / e->channels;
+      if (can_frames == 0U) {
+        Sleep(2);
+        continue;
+      }
+      if (req > (UINT32)can_frames) req = (UINT32)can_frames;
+
+      BYTE *dst = NULL;
+      if (SUCCEEDED(IAudioRenderClient_GetBuffer(ren, req, &dst)) && dst) {
+        size_t got = zc_audio_ring_pop(e->ring, (int16_t *)dst, (size_t)req * e->channels);
+        if (got < (size_t)req * e->channels) {
+          memset(((int16_t *)dst) + got, 0, ((size_t)req * e->channels - got) * sizeof(int16_t));
+        }
+        IAudioRenderClient_ReleaseBuffer(ren, req, 0);
+      }
     }
+
+    IAudioClient_Stop(cli);
+    IAudioRenderClient_Release(ren);
+    IAudioClient_Release(cli);
+    if (!aud_should_stop(e)) Sleep(250);
   }
 
-  IAudioClient_Stop(cli);
-  IAudioRenderClient_Release(ren);
-  IAudioClient_Release(cli);
   CoUninitialize();
   return 0;
 }
@@ -1887,6 +2398,9 @@ static void *pa_capture_thread(void *arg) {
   while (!aud_should_stop(e)) {
     if (p_read(pa, pcm, (size_t)ZC_AUDIO_FRAME_SAMPLES * e->channels * 2U, &err) < 0) {
       break;
+    }
+    if (!e->loopback && e->channels == 1U && e->aec && e->aec->enabled) {
+      zc_aec_process_mic_pcm(e->aec, pcm, ZC_AUDIO_FRAME_SAMPLES);
     }
     int plen = zc_audio_encode_packet(e->magic, seq++, e->channels,
                                       ZC_AUDIO_FRAME_SAMPLES, pcm, adpcm, pkt,
@@ -2038,6 +2552,150 @@ void zc_audio_engine_stop(zc_audio_engine_t *eng) {
   free(eng);
 }
 
+void zc_audio_engine_set_aec(zc_audio_engine_t *eng, zc_aec_state_t *aec) {
+  if (!eng) return;
+  eng->aec = aec;
+}
+
+void zc_aec_init(zc_aec_state_t *aec, bool enable) {
+  if (!aec) return;
+  memset(aec, 0, sizeof(*aec));
+  aec->enabled = enable;
+}
+
+void zc_aec_push_ref_pcm(zc_aec_state_t *aec, const int16_t *pcm,
+                         size_t frames, uint8_t channels) {
+  if (!aec || !aec->enabled || !pcm || frames == 0U || channels == 0U) return;
+  uint32_t mask = ZC_AEC_REF_CAP - 1U;
+  for (size_t f = 0U; f < frames; ++f) {
+    int32_t sum = 0;
+    for (uint8_t c = 0U; c < channels; ++c) {
+      sum += pcm[f * channels + c];
+    }
+    float mono = (float)sum / ((float)channels * 32768.0f);
+    aec->ref_hist[aec->ref_write & mask] = mono;
+    aec->ref_write++;
+  }
+}
+
+void zc_aec_process_mic_pcm(zc_aec_state_t *aec, int16_t *pcm, size_t samples_mono) {
+  if (!aec || !aec->enabled || !pcm || samples_mono == 0U) return;
+  const uint32_t mask = ZC_AEC_REF_CAP - 1U;
+  const float mu = 0.45f;
+  const float eps = 1e-3f;
+  /* Anchor read cursor behind write head if starved or excessively behind. */
+  uint32_t lag = aec->ref_write - aec->ref_read;
+  if (lag > ZC_AEC_REF_CAP / 2U || lag < ZC_AEC_TAPS) {
+    if (aec->ref_write >= samples_mono + ZC_AEC_TAPS) {
+      aec->ref_read = aec->ref_write - (uint32_t)samples_mono;
+    } else {
+      return;
+    }
+  }
+  for (size_t n = 0U; n < samples_mono; ++n) {
+    uint32_t rp = aec->ref_read++;
+    float y_hat = 0.0f;
+    float norm2 = eps;
+    for (uint32_t k = 0U; k < ZC_AEC_TAPS; ++k) {
+      float xk = aec->ref_hist[(rp - k) & mask];
+      y_hat += aec->weights[k] * xk;
+      norm2 += xk * xk;
+    }
+    float d = (float)pcm[n] / 32768.0f;
+    float err = d - y_hat;
+    float step = (mu * err) / norm2;
+    for (uint32_t k = 0U; k < ZC_AEC_TAPS; ++k) {
+      float xk = aec->ref_hist[(rp - k) & mask];
+      float w = aec->weights[k] + step * xk;
+      if (w > 2.0f) w = 2.0f;
+      if (w < -2.0f) w = -2.0f;
+      aec->weights[k] = w;
+    }
+    float out_f = err * 32768.0f;
+    if (out_f > 32767.0f) out_f = 32767.0f;
+    if (out_f < -32768.0f) out_f = -32768.0f;
+    pcm[n] = (int16_t)out_f;
+  }
+}
+
+static bool g_host_mute_active = false;
+static bool g_host_mute_orig = false;
+static bool g_host_mute_atexit = false;
+
+static void zc_host_mute_atexit_cb(void) {
+  if (g_host_mute_active) {
+    zc_audio_host_mute_restore();
+  }
+}
+
+int zc_audio_host_mute_push(void) {
+#ifdef _WIN32
+  if (g_host_mute_active) return 0;
+  HRESULT hr_co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+  IMMDeviceEnumerator *en = NULL;
+  IMMDevice *dev = NULL;
+  IAudioEndpointVolume *epv = NULL;
+  int rc = -1;
+  if (SUCCEEDED(CoCreateInstance(&ZC_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                 &ZC_IID_IMMDeviceEnumerator, (void **)&en)) &&
+      en &&
+      SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev)) &&
+      dev &&
+      SUCCEEDED(IMMDevice_Activate(dev, &ZC_IID_IAudioEndpointVolume, CLSCTX_ALL,
+                                   NULL, (void **)&epv)) &&
+      epv) {
+    BOOL was_muted = FALSE;
+    if (SUCCEEDED(IAudioEndpointVolume_GetMute(epv, &was_muted))) {
+      g_host_mute_orig = (was_muted != FALSE);
+      if (!g_host_mute_orig) {
+        if (SUCCEEDED(IAudioEndpointVolume_SetMute(epv, TRUE, NULL))) {
+          g_host_mute_active = true;
+          if (!g_host_mute_atexit) {
+            if (atexit(zc_host_mute_atexit_cb) == 0) g_host_mute_atexit = true;
+          }
+          rc = 0;
+        }
+      } else {
+        rc = 0;
+      }
+    }
+  }
+  if (epv) IAudioEndpointVolume_Release(epv);
+  if (dev) IMMDevice_Release(dev);
+  if (en) IMMDeviceEnumerator_Release(en);
+  if (SUCCEEDED(hr_co)) CoUninitialize();
+  return rc;
+#else
+  return 0;
+#endif
+}
+
+void zc_audio_host_mute_restore(void) {
+#ifdef _WIN32
+  if (!g_host_mute_active) return;
+  g_host_mute_active = false;
+  if (g_host_mute_orig) return;
+  HRESULT hr_co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+  IMMDeviceEnumerator *en = NULL;
+  IMMDevice *dev = NULL;
+  IAudioEndpointVolume *epv = NULL;
+  if (SUCCEEDED(CoCreateInstance(&ZC_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                 &ZC_IID_IMMDeviceEnumerator, (void **)&en)) &&
+      en &&
+      SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev)) &&
+      dev &&
+      SUCCEEDED(IMMDevice_Activate(dev, &ZC_IID_IAudioEndpointVolume, CLSCTX_ALL,
+                                   NULL, (void **)&epv)) &&
+      epv) {
+    (void)IAudioEndpointVolume_SetMute(epv, FALSE, NULL);
+  }
+  if (epv) IAudioEndpointVolume_Release(epv);
+  if (dev) IMMDevice_Release(dev);
+  if (en) IMMDeviceEnumerator_Release(en);
+  if (SUCCEEDED(hr_co)) CoUninitialize();
+#endif
+}
+
 /* =========================================================================
  * Bidirectional Clipboard Sync (ZCCB)
  * ========================================================================= */
@@ -2057,13 +2715,12 @@ int zc_clipboard_pack(uint32_t seq, const char *utf8, size_t len,
 
 int zc_clipboard_unpack(const uint8_t *pkt, size_t pkt_len,
                         uint32_t *out_seq, char *out_utf8, size_t out_cap) {
-  if (!pkt || !out_utf8 || out_cap == 0U || pkt_len < ZC_CLIPBOARD_HDR_SIZE) return -1;
-  if (memcmp(pkt, ZC_CLIPBOARD_MAGIC, 4) != 0) return -1;
-  uint32_t seq = rd_u32_le(pkt + 4);
-  uint16_t len = rd_u16_le(pkt + 8);
-  if (len > ZC_CLIPBOARD_MAX_BYTES || (size_t)ZC_CLIPBOARD_HDR_SIZE + (size_t)len > pkt_len) {
+  if (!out_utf8 || out_cap == 0U ||
+      zc_pkt_zcv_validate_clipboard(pkt, pkt_len) != ZC_PKT_ZCV_OK) {
     return -1;
   }
+  uint32_t seq = rd_u32_le(pkt + 4);
+  uint16_t len = rd_u16_le(pkt + 8);
   size_t copy_n = ((size_t)len < out_cap - 1U) ? (size_t)len : (out_cap - 1U);
   if (copy_n > 0U) memcpy(out_utf8, pkt + ZC_CLIPBOARD_HDR_SIZE, copy_n);
   out_utf8[copy_n] = '\0';
@@ -2160,11 +2817,569 @@ int zc_clipboard_set_text(const char *utf8) {
   FILE *fp = popen(cmd, "w");
   if (!fp) return -1;
   size_t len = strlen(utf8);
-  if (len > ZC_CLIPBOARD_MAX_BYTES) len = ZC_CLIPBOARD_MAX_BYTES;
+  if (len > ZC_CLIP_EXT_MAX_BYTES) len = ZC_CLIP_EXT_MAX_BYTES;
   size_t nw = fwrite(utf8, 1U, len, fp);
   pclose(fp);
   return (nw == len) ? 0 : -1;
 #endif
+}
+
+int zc_clipboard_pack_chunk(uint32_t seq, uint32_t total_len,
+                            uint16_t chunk_idx, uint16_t total_chunks,
+                            const char *data, uint16_t chunk_len,
+                            uint8_t *out_pkt, size_t out_cap) {
+  if (!out_pkt || !data || chunk_len > ZC_CLIP_CHUNK_MAX_PAYLOAD ||
+      total_len > ZC_CLIP_EXT_MAX_BYTES || total_chunks == 0U ||
+      chunk_idx >= total_chunks ||
+      out_cap < (size_t)(ZC_CLIP_CHUNK_HDR_SIZE + chunk_len)) {
+    return -1;
+  }
+  memcpy(out_pkt, ZC_CLIP_CHUNK_MAGIC, 4);
+  wr_u32_le(out_pkt + 4, seq);
+  wr_u32_le(out_pkt + 8, total_len);
+  wr_u16_le(out_pkt + 12, chunk_len);
+  out_pkt[14] = (uint8_t)(chunk_idx & 0xFFU);
+  out_pkt[15] = (uint8_t)(total_chunks & 0xFFU);
+  if (chunk_len > 0U) {
+    memcpy(out_pkt + ZC_CLIP_CHUNK_HDR_SIZE, data, chunk_len);
+  }
+  return (int)(ZC_CLIP_CHUNK_HDR_SIZE + chunk_len);
+}
+
+int zc_clipboard_reasm_feed(zc_clipboard_reasm_t *r, const uint8_t *pkt, size_t pkt_len,
+                            uint32_t *out_seq, const char **out_utf8, size_t *out_len) {
+  if (!r || zc_pkt_zcv_validate_clip_chunk(pkt, pkt_len) != ZC_PKT_ZCV_OK) return -1;
+  uint32_t seq = rd_u32_le(pkt + 4);
+  uint32_t total_len = rd_u32_le(pkt + 8);
+  uint16_t chunk_len = rd_u16_le(pkt + 12);
+  uint16_t chunk_idx = (uint16_t)pkt[14];
+  uint16_t total_chunks = (uint16_t)pkt[15];
+  if (total_len == 0U || total_len > ZC_CLIP_EXT_MAX_BYTES ||
+      total_chunks == 0U || total_chunks > 64U || chunk_idx >= total_chunks) {
+    return -1;
+  }
+  size_t off = (size_t)chunk_idx * ZC_CLIP_CHUNK_MAX_PAYLOAD;
+  if (off + chunk_len > total_len) return -1;
+  if (seq != r->active_seq) {
+    memset(r, 0, sizeof(*r));
+    r->active_seq = seq;
+    r->total_len = total_len;
+    r->total_chunks = total_chunks;
+  }
+  if (r->total_len != total_len || r->total_chunks != total_chunks) return -1;
+  if (!r->chunk_seen[chunk_idx]) {
+    if (chunk_len > 0U) {
+      memcpy(r->buf + off, pkt + ZC_CLIP_CHUNK_HDR_SIZE, chunk_len);
+    }
+    r->chunk_seen[chunk_idx] = 1U;
+    r->received_chunks++;
+  }
+  if (r->received_chunks == r->total_chunks) {
+    r->buf[r->total_len] = '\0';
+    if (out_seq) *out_seq = r->active_seq;
+    if (out_utf8) *out_utf8 = r->buf;
+    if (out_len) *out_len = r->total_len;
+    return 1;
+  }
+  return 0;
+}
+
+int zc_file_sanitize_name(const char *raw_name, char *out_name, size_t out_cap) {
+  if (!raw_name || !out_name || out_cap < 4U) return -1;
+  const char *base = raw_name;
+  for (const char *p = raw_name; *p; ++p) {
+    if (*p == '/' || *p == '\\') base = p + 1;
+  }
+  size_t wi = 0U;
+  for (const char *p = base; *p && wi + 1U < out_cap; ++p) {
+    unsigned char ch = (unsigned char)*p;
+    if (ch < 0x20U || ch == '<' || ch == '>' || ch == ':' || ch == '"' ||
+        ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*') {
+      out_name[wi++] = '_';
+    } else {
+      out_name[wi++] = (char)ch;
+    }
+  }
+  out_name[wi] = '\0';
+  if (wi == 0U || strcmp(out_name, ".") == 0 || strcmp(out_name, "..") == 0) {
+    snprintf(out_name, out_cap, "received_file.bin");
+  }
+  return 0;
+}
+
+int zc_file_pack_chunk(uint32_t transfer_id, uint32_t total_bytes,
+                       uint16_t chunk_idx, uint16_t total_chunks,
+                       const uint8_t *data, uint16_t chunk_len,
+                       uint8_t *out_pkt, size_t out_cap) {
+  if (!out_pkt || (!data && chunk_len > 0U) ||
+      chunk_len > ZC_FILE_CHUNK_MAX_PAYLOAD || total_bytes > ZC_FILE_MAX_BYTES ||
+      total_chunks == 0U || chunk_idx >= total_chunks ||
+      out_cap < (size_t)(ZC_FILE_CHUNK_HDR_SIZE + chunk_len)) {
+    return -1;
+  }
+  memcpy(out_pkt, ZC_FILE_CHUNK_MAGIC, 4);
+  wr_u32_le(out_pkt + 4, transfer_id);
+  wr_u32_le(out_pkt + 8, total_bytes);
+  wr_u16_le(out_pkt + 12, chunk_len);
+  /* Encode 16-bit chunk/total in lower or single-byte header? Note 16B header:
+     bytes 14..15 carry chunk_idx u16 when total_chunks fits or meta chunk_idx==0 carries filename!
+     Wait: pack chunk_idx into u8 at 14 and total_chunks u8 at 15 for <=255 chunks OR chunk_idx == 0 metadata.
+     Wait: we store uint16_t chunk_idx via extra 2 bytes in payload? No, keep header clean:
+     for transfers <= 16 MB with 1024 B chunks, total_chunks can be >255, so bytes 14..15 carry chunk_idx (u16),
+     and chunk_idx == 0 payload starts with [u32 magic 'ZCFT'? No, u16 total_chunks][u16 name_len][name bytes]. */
+  wr_u16_le(out_pkt + 14, chunk_idx);
+  (void)total_chunks;
+  if (chunk_len > 0U) {
+    memcpy(out_pkt + ZC_FILE_CHUNK_HDR_SIZE, data, chunk_len);
+  }
+  return (int)(ZC_FILE_CHUNK_HDR_SIZE + chunk_len);
+}
+
+void zc_file_rx_destroy(zc_file_rx_t *rx) {
+  if (!rx) return;
+  free(rx->data);
+  free(rx->chunk_seen);
+  memset(rx, 0, sizeof(*rx));
+}
+
+int zc_file_rx_feed(zc_file_rx_t *rx, const uint8_t *pkt, size_t pkt_len,
+                    const char *dest_dir, char *out_saved_path, size_t out_path_cap) {
+  if (!rx || zc_pkt_zcv_validate_file_chunk(pkt, pkt_len) != ZC_PKT_ZCV_OK) return -1;
+  uint32_t tid = rd_u32_le(pkt + 4);
+  uint32_t total_bytes = rd_u32_le(pkt + 8);
+  uint16_t chunk_len = rd_u16_le(pkt + 12);
+  uint16_t chunk_idx = rd_u16_le(pkt + 14);
+  if (total_bytes > ZC_FILE_MAX_BYTES) return -1;
+
+  if (tid != rx->active_id) {
+    zc_file_rx_destroy(rx);
+    rx->active_id = tid;
+    rx->total_bytes = total_bytes;
+    uint32_t n_data_chunks =
+        (total_bytes + ZC_FILE_CHUNK_MAX_PAYLOAD - 1U) / ZC_FILE_CHUNK_MAX_PAYLOAD;
+    if (n_data_chunks == 0U) n_data_chunks = 1U;
+    rx->total_chunks = (uint16_t)(1U + n_data_chunks); /* chunk 0 = metadata, 1.. = data */
+    if (total_bytes > 0U) {
+      rx->data = (uint8_t *)calloc(total_bytes, 1U);
+      if (!rx->data) return -1;
+      rx->cap = total_bytes;
+    }
+    rx->chunk_seen = (uint8_t *)calloc(rx->total_chunks, 1U);
+    if (!rx->chunk_seen) {
+      zc_file_rx_destroy(rx);
+      return -1;
+    }
+    rx->seen_cap = rx->total_chunks;
+    snprintf(rx->file_name, sizeof(rx->file_name), "transfer_%u.bin", (unsigned)tid);
+  }
+
+  if (chunk_idx >= rx->total_chunks || total_bytes != rx->total_bytes) return -1;
+  if (chunk_idx == 0U) {
+    char raw_name[256];
+    size_t nc = (chunk_len < sizeof(raw_name) - 1U) ? chunk_len : (sizeof(raw_name) - 1U);
+    if (nc > 0U) memcpy(raw_name, pkt + ZC_FILE_CHUNK_HDR_SIZE, nc);
+    raw_name[nc] = '\0';
+    (void)zc_file_sanitize_name(raw_name, rx->file_name, sizeof(rx->file_name));
+  } else {
+    size_t off = (size_t)(chunk_idx - 1U) * ZC_FILE_CHUNK_MAX_PAYLOAD;
+    if (off + chunk_len > rx->total_bytes) return -1;
+    if (!rx->chunk_seen[chunk_idx] && chunk_len > 0U && rx->data) {
+      memcpy(rx->data + off, pkt + ZC_FILE_CHUNK_HDR_SIZE, chunk_len);
+    }
+  }
+  if (!rx->chunk_seen[chunk_idx]) {
+    rx->chunk_seen[chunk_idx] = 1U;
+    rx->received_chunks++;
+  }
+
+  if (rx->received_chunks == rx->total_chunks) {
+    char dir_buf[512];
+    if (dest_dir && dest_dir[0] != '\0') {
+      snprintf(dir_buf, sizeof(dir_buf), "%s", dest_dir);
+    } else {
+#ifdef _WIN32
+      const char *up = getenv("USERPROFILE");
+      snprintf(dir_buf, sizeof(dir_buf), "%s\\Downloads\\zcstream_received",
+               up ? up : ".");
+      _mkdir(dir_buf);
+#else
+      const char *hm = getenv("HOME");
+      snprintf(dir_buf, sizeof(dir_buf), "%s/Downloads/zcstream_received",
+               hm ? hm : ".");
+      (void)dir_buf;
+#endif
+    }
+#ifdef _WIN32
+    _mkdir(dir_buf);
+#endif
+    char full_path[768];
+#ifdef _WIN32
+    snprintf(full_path, sizeof(full_path), "%s\\%s", dir_buf, rx->file_name);
+#else
+    snprintf(full_path, sizeof(full_path), "%s/%s", dir_buf, rx->file_name);
+#endif
+    FILE *fp = fopen(full_path, "wb");
+    if (!fp) return -1;
+    if (rx->total_bytes > 0U && rx->data) {
+      size_t nw = fwrite(rx->data, 1U, rx->total_bytes, fp);
+      if (nw != rx->total_bytes) {
+        fclose(fp);
+        return -1;
+      }
+    }
+    fclose(fp);
+    if (out_saved_path && out_path_cap > 0U) {
+      snprintf(out_saved_path, out_path_cap, "%s", full_path);
+    }
+    return 1;
+  }
+  return 0;
+}
+
+static zc_display_guard_t *g_disp_guard = NULL;
+static bool g_disp_atexit = false;
+
+static void zc_disp_atexit_cb(void) {
+  if (g_disp_guard && g_disp_guard->active) {
+    zc_display_restore(g_disp_guard);
+  }
+}
+
+int zc_display_match_resolution(zc_display_guard_t *g, uint32_t display_idx,
+                                uint32_t target_w, uint32_t target_h, uint32_t target_fps) {
+  if (!g || target_w == 0U || target_h == 0U) return -1;
+#ifdef _WIN32
+  DISPLAY_DEVICEA dd;
+  memset(&dd, 0, sizeof(dd));
+  dd.cb = sizeof(dd);
+  uint32_t active_idx = 0U;
+  char dev_name[64] = "";
+  for (DWORD i = 0; EnumDisplayDevicesA(NULL, i, &dd, 0); ++i) {
+    if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) {
+      if (active_idx == display_idx) {
+        snprintf(dev_name, sizeof(dev_name), "%s", dd.DeviceName);
+        break;
+      }
+      active_idx++;
+    }
+    memset(&dd, 0, sizeof(dd));
+    dd.cb = sizeof(dd);
+  }
+  if (!dev_name[0]) return -1;
+  DEVMODEA orig;
+  memset(&orig, 0, sizeof(orig));
+  orig.dmSize = sizeof(orig);
+  if (!EnumDisplaySettingsA(dev_name, ENUM_CURRENT_SETTINGS, &orig)) return -1;
+  if (orig.dmPelsWidth == target_w && orig.dmPelsHeight == target_h &&
+      (target_fps == 0U || orig.dmDisplayFrequency == target_fps)) {
+    return 0;
+  }
+  DEVMODEA cand = orig;
+  cand.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+  cand.dmPelsWidth = target_w;
+  cand.dmPelsHeight = target_h;
+  if (target_fps > 0U) {
+    cand.dmFields |= DM_DISPLAYFREQUENCY;
+    cand.dmDisplayFrequency = target_fps;
+  }
+  LONG rc = ChangeDisplaySettingsExA(dev_name, &cand, NULL, CDS_TEST, NULL);
+  if (rc != DISP_CHANGE_SUCCESSFUL && target_fps > 0U) {
+    cand.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    rc = ChangeDisplaySettingsExA(dev_name, &cand, NULL, CDS_TEST, NULL);
+  }
+  if (rc != DISP_CHANGE_SUCCESSFUL) return -1;
+  rc = ChangeDisplaySettingsExA(dev_name, &cand, NULL, 0, NULL);
+  if (rc != DISP_CHANGE_SUCCESSFUL) return -1;
+
+  memset(g, 0, sizeof(*g));
+  g->active = true;
+  g->display_idx = display_idx;
+  snprintf(g->dev_name, sizeof(g->dev_name), "%s", dev_name);
+  g->orig_w = orig.dmPelsWidth;
+  g->orig_h = orig.dmPelsHeight;
+  g->orig_hz = orig.dmDisplayFrequency;
+  g_disp_guard = g;
+  if (!g_disp_atexit) {
+    if (atexit(zc_disp_atexit_cb) == 0) g_disp_atexit = true;
+  }
+  return 0;
+#else
+  (void)g; (void)display_idx; (void)target_w; (void)target_h; (void)target_fps;
+  return -1;
+#endif
+}
+
+int zc_display_attach_virtual_if_present(zc_display_guard_t *g, uint32_t w,
+                                         uint32_t h, uint32_t fps,
+                                         uint32_t *out_display_idx) {
+#ifdef _WIN32
+  if (!g) return -1;
+  DISPLAY_DEVICEA dd;
+  memset(&dd, 0, sizeof(dd));
+  dd.cb = sizeof(dd);
+  uint32_t active_before = 0U;
+  for (DWORD i = 0; EnumDisplayDevicesA(NULL, i, &dd, 0); ++i) {
+    if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) active_before++;
+    if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
+        (strstr(dd.DeviceString, "Virtual") != NULL ||
+         strstr(dd.DeviceString, "Idd") != NULL ||
+         strstr(dd.DeviceString, "Indirect") != NULL)) {
+      DEVMODEA dm;
+      memset(&dm, 0, sizeof(dm));
+      dm.dmSize = sizeof(dm);
+      dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
+      dm.dmPelsWidth = w ? w : 1920U;
+      dm.dmPelsHeight = h ? h : 1080U;
+      if (fps > 0U) {
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+        dm.dmDisplayFrequency = fps;
+      }
+      dm.dmPosition.x = 4096;
+      dm.dmPosition.y = 0;
+      if (ChangeDisplaySettingsExA(dd.DeviceName, &dm, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL) ==
+          DISP_CHANGE_SUCCESSFUL &&
+          ChangeDisplaySettingsExA(NULL, NULL, NULL, 0, NULL) == DISP_CHANGE_SUCCESSFUL) {
+        memset(g, 0, sizeof(*g));
+        g->active = true;
+        g->attached_virtual = true;
+        snprintf(g->dev_name, sizeof(g->dev_name), "%s", dd.DeviceName);
+        if (out_display_idx) *out_display_idx = active_before;
+        g_disp_guard = g;
+        if (!g_disp_atexit) {
+          if (atexit(zc_disp_atexit_cb) == 0) g_disp_atexit = true;
+        }
+        return 0;
+      }
+    }
+    memset(&dd, 0, sizeof(dd));
+    dd.cb = sizeof(dd);
+  }
+  return -1;
+#else
+  (void)g; (void)w; (void)h; (void)fps; (void)out_display_idx;
+  return -1;
+#endif
+}
+
+void zc_display_restore(zc_display_guard_t *g) {
+#ifdef _WIN32
+  if (!g || !g->active) return;
+  g->active = false;
+  if (g_disp_guard == g) g_disp_guard = NULL;
+  if (g->attached_virtual && g->dev_name[0]) {
+    DEVMODEA dm;
+    memset(&dm, 0, sizeof(dm));
+    dm.dmSize = sizeof(dm);
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
+    dm.dmPelsWidth = 0U;
+    dm.dmPelsHeight = 0U;
+    (void)ChangeDisplaySettingsExA(g->dev_name, &dm, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
+    (void)ChangeDisplaySettingsExA(NULL, NULL, NULL, 0, NULL);
+  } else if (g->dev_name[0] && g->orig_w > 0U && g->orig_h > 0U) {
+    DEVMODEA orig;
+    memset(&orig, 0, sizeof(orig));
+    orig.dmSize = sizeof(orig);
+    orig.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    orig.dmPelsWidth = g->orig_w;
+    orig.dmPelsHeight = g->orig_h;
+    if (g->orig_hz > 0U) {
+      orig.dmFields |= DM_DISPLAYFREQUENCY;
+      orig.dmDisplayFrequency = g->orig_hz;
+    }
+    (void)ChangeDisplaySettingsExA(g->dev_name, &orig, NULL, 0, NULL);
+  }
+#else
+  (void)g;
+#endif
+}
+
+/* Minimal RFC 6762 mDNS Wire Helpers (_zcstream._udp.local) */
+static int mdns_write_qname(uint8_t *dst, size_t cap, size_t *io_off,
+                            const char *label1, const char *label2,
+                            const char *label3, const char *label4) {
+  const char *labels[4] = {label1, label2, label3, label4};
+  size_t pos = *io_off;
+  for (int i = 0; i < 4; ++i) {
+    if (!labels[i]) continue;
+    size_t l = strlen(labels[i]);
+    if (l == 0U || l > 63U || pos + 1U + l >= cap) return -1;
+    dst[pos++] = (uint8_t)l;
+    memcpy(dst + pos, labels[i], l);
+    pos += l;
+  }
+  if (pos >= cap) return -1;
+  dst[pos++] = 0U;
+  *io_off = pos;
+  return 0;
+}
+
+static size_t mdns_skip_name(const uint8_t *pkt, size_t len, size_t off) {
+  while (off < len) {
+    uint8_t c = pkt[off];
+    if (c == 0U) return off + 1U;
+    if ((c & 0xC0U) == 0xC0U) return (off + 2U <= len) ? (off + 2U) : len;
+    off += 1U + c;
+  }
+  return len;
+}
+
+int zc_mdns_build_query(uint8_t *out, size_t out_cap) {
+  if (!out || out_cap < 48U) return -1;
+  memset(out, 0, 12U);
+  out[4] = 0U; out[5] = 1U; /* QDCOUNT = 1 */
+  size_t off = 12U;
+  if (mdns_write_qname(out, out_cap, &off, "_zcstream", "_udp", "local", NULL) != 0) return -1;
+  if (off + 4U > out_cap) return -1;
+  out[off++] = 0U; out[off++] = 12U; /* PTR */
+  out[off++] = 0U; out[off++] = 1U;  /* IN */
+  return (int)off;
+}
+
+int zc_mdns_parse_query(const uint8_t *pkt, size_t len) {
+  if (!pkt || len < 18U) return 0;
+  uint16_t flags = (uint16_t)(((uint16_t)pkt[2] << 8) | pkt[3]);
+  uint16_t qd = (uint16_t)(((uint16_t)pkt[4] << 8) | pkt[5]);
+  if ((flags & 0x8000U) != 0U || qd == 0U) return 0;
+  static const uint8_t k_svc[] = {
+      9, '_','z','c','s','t','r','e','a','m', 4, '_','u','d','p', 5, 'l','o','c','a','l', 0};
+  if (12U + sizeof(k_svc) + 4U <= len && memcmp(pkt + 12U, k_svc, sizeof(k_svc)) == 0) {
+    return 1;
+  }
+  return 0;
+}
+
+int zc_mdns_build_response(const char *host_name, uint32_t ipv4_net_order,
+                           uint16_t port, const char *txt_info,
+                           uint8_t *out, size_t out_cap) {
+  if (!host_name || !host_name[0] || !out || out_cap < 160U) return -1;
+  char clean_host[64];
+  snprintf(clean_host, sizeof(clean_host), "%s", host_name);
+  for (char *p = clean_host; *p; ++p) {
+    if (*p == '.' || *p == ' ' || *p == '|') *p = '-';
+  }
+  memset(out, 0, 12U);
+  out[2] = 0x84U; out[3] = 0x00U; /* QR=1, AA=1 */
+  out[6] = 0U; out[7] = 4U;       /* ANCOUNT = 4 (PTR, SRV, TXT, A) */
+  size_t off = 12U;
+
+  /* 1. PTR _zcstream._udp.local -> host._zcstream._udp.local */
+  if (mdns_write_qname(out, out_cap, &off, "_zcstream", "_udp", "local", NULL) != 0) return -1;
+  if (off + 10U > out_cap) return -1;
+  out[off++] = 0U; out[off++] = 12U; /* PTR */
+  out[off++] = 0U; out[off++] = 1U;
+  out[off++] = 0U; out[off++] = 0U; out[off++] = 0U; out[off++] = 120U;
+  size_t ptr_rdlen_off = off; off += 2U;
+  size_t inst_start = off;
+  if (mdns_write_qname(out, out_cap, &off, clean_host, "_zcstream", "_udp", "local") != 0) return -1;
+  uint16_t ptr_rdlen = (uint16_t)(off - inst_start);
+  out[ptr_rdlen_off] = (uint8_t)(ptr_rdlen >> 8);
+  out[ptr_rdlen_off + 1U] = (uint8_t)(ptr_rdlen & 0xFFU);
+
+  /* 2. SRV host._zcstream._udp.local -> host.local:port */
+  if (mdns_write_qname(out, out_cap, &off, clean_host, "_zcstream", "_udp", "local") != 0) return -1;
+  if (off + 16U > out_cap) return -1;
+  out[off++] = 0U; out[off++] = 33U; /* SRV */
+  out[off++] = 0x80U; out[off++] = 1U;
+  out[off++] = 0U; out[off++] = 0U; out[off++] = 0U; out[off++] = 120U;
+  size_t srv_rdlen_off = off; off += 2U;
+  size_t srv_start = off;
+  out[off++] = 0U; out[off++] = 0U; /* prio */
+  out[off++] = 0U; out[off++] = 0U; /* weight */
+  out[off++] = (uint8_t)(port >> 8);
+  out[off++] = (uint8_t)(port & 0xFFU);
+  if (mdns_write_qname(out, out_cap, &off, clean_host, "local", NULL, NULL) != 0) return -1;
+  uint16_t srv_rdlen = (uint16_t)(off - srv_start);
+  out[srv_rdlen_off] = (uint8_t)(srv_rdlen >> 8);
+  out[srv_rdlen_off + 1U] = (uint8_t)(srv_rdlen & 0xFFU);
+
+  /* 3. TXT host._zcstream._udp.local */
+  const char *txt = txt_info ? txt_info : "info=zcstream";
+  size_t tlen = strlen(txt);
+  if (tlen > 250U) tlen = 250U;
+  if (mdns_write_qname(out, out_cap, &off, clean_host, "_zcstream", "_udp", "local") != 0) return -1;
+  if (off + 11U + tlen > out_cap) return -1;
+  out[off++] = 0U; out[off++] = 16U; /* TXT */
+  out[off++] = 0x80U; out[off++] = 1U;
+  out[off++] = 0U; out[off++] = 0U; out[off++] = 0U; out[off++] = 120U;
+  uint16_t txt_rdlen = (uint16_t)(1U + tlen);
+  out[off++] = (uint8_t)(txt_rdlen >> 8);
+  out[off++] = (uint8_t)(txt_rdlen & 0xFFU);
+  out[off++] = (uint8_t)tlen;
+  memcpy(out + off, txt, tlen);
+  off += tlen;
+
+  /* 4. A host.local -> ipv4_net_order */
+  if (mdns_write_qname(out, out_cap, &off, clean_host, "local", NULL, NULL) != 0) return -1;
+  if (off + 14U > out_cap) return -1;
+  out[off++] = 0U; out[off++] = 1U; /* A */
+  out[off++] = 0x80U; out[off++] = 1U;
+  out[off++] = 0U; out[off++] = 0U; out[off++] = 0U; out[off++] = 120U;
+  out[off++] = 0U; out[off++] = 4U;
+  memcpy(out + off, &ipv4_net_order, 4U);
+  off += 4U;
+
+  return (int)off;
+}
+
+int zc_mdns_parse_response(const uint8_t *pkt, size_t len,
+                           char *out_name, size_t name_cap,
+                           char *out_ip, size_t ip_cap,
+                           uint16_t *out_port,
+                           char *out_txt, size_t txt_cap) {
+  if (!pkt || len < 12U) return -1;
+  uint16_t flags = (uint16_t)(((uint16_t)pkt[2] << 8) | pkt[3]);
+  uint16_t qd = (uint16_t)(((uint16_t)pkt[4] << 8) | pkt[5]);
+  uint16_t an = (uint16_t)(((uint16_t)pkt[6] << 8) | pkt[7]);
+  if ((flags & 0x8000U) == 0U || an == 0U) return -1;
+  if (out_name && name_cap) out_name[0] = '\0';
+  if (out_ip && ip_cap) out_ip[0] = '\0';
+  if (out_port) *out_port = 0U;
+  if (out_txt && txt_cap) out_txt[0] = '\0';
+
+  size_t off = 12U;
+  for (uint16_t q = 0U; q < qd && off < len; ++q) {
+    off = mdns_skip_name(pkt, len, off);
+    off += 4U;
+  }
+  bool got_srv = false, got_a = false;
+  for (uint16_t a = 0U; a < an && off < len; ++a) {
+    size_t rr_name_off = off;
+    off = mdns_skip_name(pkt, len, off);
+    if (off + 10U > len) break;
+    uint16_t rtype = (uint16_t)(((uint16_t)pkt[off] << 8) | pkt[off + 1U]);
+    uint16_t rdlen = (uint16_t)(((uint16_t)pkt[off + 8U] << 8) | pkt[off + 9U]);
+    off += 10U;
+    if (off + rdlen > len) break;
+    if (rtype == 33U && rdlen >= 6U) {
+      if (out_port) *out_port = (uint16_t)(((uint16_t)pkt[off + 4U] << 8) | pkt[off + 5U]);
+      if (out_name && name_cap > 1U && rr_name_off < len && pkt[rr_name_off] > 0U &&
+          (pkt[rr_name_off] & 0xC0U) == 0U) {
+        size_t l = pkt[rr_name_off];
+        if (rr_name_off + 1U + l <= len) {
+          size_t cp = (l < name_cap - 1U) ? l : (name_cap - 1U);
+          memcpy(out_name, pkt + rr_name_off + 1U, cp);
+          out_name[cp] = '\0';
+        }
+      }
+      got_srv = true;
+    } else if (rtype == 16U && rdlen >= 1U) {
+      size_t sl = pkt[off];
+      if (1U + sl <= rdlen && out_txt && txt_cap > 1U) {
+        size_t cp = (sl < txt_cap - 1U) ? sl : (txt_cap - 1U);
+        memcpy(out_txt, pkt + off + 1U, cp);
+        out_txt[cp] = '\0';
+      }
+    } else if (rtype == 1U && rdlen == 4U) {
+      if (out_ip && ip_cap >= 16U) {
+        snprintf(out_ip, ip_cap, "%u.%u.%u.%u",
+                 (unsigned)pkt[off], (unsigned)pkt[off + 1U],
+                 (unsigned)pkt[off + 2U], (unsigned)pkt[off + 3U]);
+      }
+      got_a = true;
+    }
+    off += rdlen;
+  }
+  return (got_srv && got_a) ? 0 : -1;
 }
 
 /* =========================================================================
