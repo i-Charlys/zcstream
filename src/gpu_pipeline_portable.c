@@ -22,6 +22,7 @@
 #include "zcvid_stack_advances.h"
 #include "zc_pkt_zcv_validator.h"
 #include "gpu_vulkan_probe.h"
+#include "wayland_portal_capture.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1712,6 +1713,8 @@ struct gpu_pipeline_s {
   bool separate_cursor;
   gpu_file_drop_cb_t file_drop_cb;
   void *file_drop_ud;
+  zc_wl_cap_t *wl_cap;
+  bool wl_cap_failed;
 
 #ifdef ZC_PORTABLE_HAVE_X11
   void *x11_lib;
@@ -1790,6 +1793,7 @@ struct gpu_pipeline_s {
 };
 
 static uint32_t g_port_display_idx = 0U;
+static bool g_port_wayland_cap = false;
 
 static size_t port_pack_sorted(const uint32_t *rec, const uint64_t *a, uint32_t num,
                                uint32_t ncls, uint8_t *out, bool tq_v4) {
@@ -2652,6 +2656,19 @@ typedef struct {
   unsigned long *possible;
 } zc_port_xrr_crtc_t;
 
+static void *port_xrandr_lib(void) {
+  static void *cached = NULL;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    /* Keep Xrandr mapped for process lifetime: Xlib registers XESetCloseDisplay
+     * extension callbacks inside libXrandr that execute later in XCloseDisplay. */
+    cached = dlopen("libXrandr.so.2", RTLD_LAZY);
+    if (!cached) cached = dlopen("libXrandr.so", RTLD_LAZY);
+  }
+  return cached;
+}
+
 static void port_x11_pick_monitor_rect(Display *dpy, Window root, int root_w, int root_h,
                                        uint32_t disp_idx, int *out_x, int *out_y,
                                        uint32_t *out_w, uint32_t *out_h) {
@@ -2659,8 +2676,7 @@ static void port_x11_pick_monitor_rect(Display *dpy, Window root, int root_w, in
   *out_y = 0;
   *out_w = (uint32_t)root_w;
   *out_h = (uint32_t)root_h;
-  void *xrr = dlopen("libXrandr.so.2", RTLD_LAZY);
-  if (!xrr) xrr = dlopen("libXrandr.so", RTLD_LAZY);
+  void *xrr = port_xrandr_lib();
   if (!xrr) return;
   zc_port_xrr_res_t *(*p_res)(Display *, Window) = NULL;
   void (*p_fres)(zc_port_xrr_res_t *) = NULL;
@@ -2717,7 +2733,6 @@ static void port_x11_pick_monitor_rect(Display *dpy, Window root, int root_w, in
       p_fres(res);
     }
   }
-  dlclose(xrr);
 }
 
 static bool port_x11_open_capture(gpu_pipeline_t *p) {
@@ -3113,16 +3128,43 @@ int gpu_pipeline_create_zcvid(gpu_pipeline_t **out_pipe, uint32_t width,
       port_log_err("[DISPLAY] X11 window unavailable (no DISPLAY / libX11) — decoding headless.\n");
     }
   } else {
-    if (port_x11_open_capture(p)) {
+    bool cap_started = false;
+    if (g_port_wayland_cap) {
+      p->wl_cap = zc_wl_cap_create(width, height, p->fps);
+      if (p->wl_cap) {
+        p->force_synth = false;
+        cap_started = true;
+        if (out_info) {
+          out_info->using_desktop_dup = true;
+          snprintf(out_info->adapter_name, sizeof(out_info->adapter_name),
+                   "Linux Wayland PipeWire Portal Capture (-> %ux%u)", width, height);
+        }
+      }
+    }
+    if (!cap_started && port_x11_open_capture(p)) {
       p->force_synth = false;
+      cap_started = true;
       if (out_info) {
         out_info->using_desktop_dup = true;
         snprintf(out_info->adapter_name, sizeof(out_info->adapter_name),
                  "Linux X11 Desktop Capture (%ux%u -> %ux%u)",
                  p->x11_cap_w, p->x11_cap_h, width, height);
       }
-    } else {
-      port_log_err("[CAPTURE] X11 desktop capture unavailable (Wayland/headless) — falling back to synthetic test pattern.\n");
+    }
+    if (!cap_started) {
+      port_log_err("[CAPTURE] Desktop capture unavailable (Wayland/headless) — falling back to synthetic test pattern.\n");
+    }
+  }
+#else
+  if (!show_window && g_port_wayland_cap) {
+    p->wl_cap = zc_wl_cap_create(width, height, p->fps);
+    if (p->wl_cap) {
+      p->force_synth = false;
+      if (out_info) {
+        out_info->using_desktop_dup = true;
+        snprintf(out_info->adapter_name, sizeof(out_info->adapter_name),
+                 "Linux Wayland PipeWire Portal Capture (-> %ux%u)", width, height);
+      }
     }
   }
 #endif
@@ -3137,6 +3179,10 @@ void gpu_pipeline_destroy(gpu_pipeline_t *p) {
   if (!p) return;
   if (p->mouse_locked) port_x11_set_mouse_lock(p, false);
   gpu_pipeline_flush_release_all(p);
+  if (p->wl_cap) {
+    zc_wl_cap_destroy(p->wl_cap);
+    p->wl_cap = NULL;
+  }
 #ifdef ZC_PORTABLE_HAVE_X11
   port_x11_cleanup(p);
 #endif
@@ -3314,6 +3360,10 @@ void gpu_pipeline_set_display_index(uint32_t display_idx) {
 #ifndef ZC_PORTABLE_HAVE_X11
   (void)g_port_display_idx;
 #endif
+}
+
+void gpu_pipeline_set_wayland_capture(bool enable) {
+  g_port_wayland_cap = enable;
 }
 
 void gpu_pipeline_set_fullscreen(gpu_pipeline_t *p, bool fullscreen) {
@@ -4038,8 +4088,15 @@ int gpu_pipeline_capture_and_encode(gpu_pipeline_t *p, uint32_t frame_idx,
 
   uint64_t tc0 = qpc_now_us();
   bool captured = false;
+  if (!p->force_synth && p->wl_cap) {
+    captured = zc_wl_cap_copy_yuv(p->wl_cap, p->src_yuv, p->width, p->height);
+    if (!captured && !p->wl_cap_failed && zc_wl_cap_has_failed(p->wl_cap)) {
+      p->wl_cap_failed = true;
+      port_log_err("[CAPTURE] Wayland PipeWire capture unavailable — falling back to synthetic pattern.\n");
+    }
+  }
 #ifdef ZC_PORTABLE_HAVE_X11
-  if (!p->force_synth && p->x11_cap_ok) {
+  if (!captured && !p->force_synth && p->x11_cap_ok) {
     captured = port_x11_capture_yuv(p);
     if (!captured && !p->x11_cap_failed) {
       p->x11_cap_failed = true;

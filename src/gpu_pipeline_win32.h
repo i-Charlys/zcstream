@@ -199,6 +199,7 @@ bool gpu_pipeline_pump_events(gpu_pipeline_t *pipe);
 
 typedef void (*gpu_input_cb_t)(const zc_input_event_t *ev, void *userdata);
 void gpu_pipeline_set_display_index(uint32_t display_idx);
+void gpu_pipeline_set_wayland_capture(bool enable);
 void gpu_pipeline_set_input_callback(gpu_pipeline_t *pipe, gpu_input_cb_t cb, void *userdata);
 uint32_t gpu_pipeline_get_mod_mask(const gpu_pipeline_t *pipe);
 void gpu_pipeline_flush_release_all(gpu_pipeline_t *pipe);

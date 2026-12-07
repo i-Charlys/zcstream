@@ -5,6 +5,9 @@
 #include <windows.h>
 #include <mmsystem.h>
 #else
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -865,6 +868,9 @@ static zc_sock_t zc_mdns_open_responder(void) {
   if (s == ZC_INVALID_SOCK) return ZC_INVALID_SOCK;
   int reuse = 1;
   (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+#ifdef SO_REUSEPORT
+  (void)setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (const char *)&reuse, sizeof(reuse));
+#endif
   struct sockaddr_in b;
   memset(&b, 0, sizeof(b));
   b.sin_family = AF_INET;
@@ -1575,6 +1581,10 @@ static int run_sender(stream_codec_t codec, const char *host, uint16_t port,
     }
   }
   gpu_pipeline_set_display_index(eff_display);
+  {
+    const char *no_wl = getenv("ZC_NO_WAYLAND_CAPTURE");
+    gpu_pipeline_set_wayland_capture(!no_wl || no_wl[0] == '\0' || no_wl[0] == '0');
+  }
   gpu_pipeline_info_t info;
   gpu_pipeline_t *gpu =
       create_pipeline(codec, width, height, fps, bitrate_bps, false, &info);

@@ -563,6 +563,10 @@ void gpu_pipeline_set_display_index(uint32_t display_idx) {
   g_display_idx = display_idx;
 }
 
+void gpu_pipeline_set_wayland_capture(bool enable) {
+  (void)enable;
+}
+
 static HHOOK g_ll_kbd_hook = NULL;
 static gpu_pipeline_t *g_ll_kbd_pipe = NULL;
 static bool g_ll_atexit_reg = false;

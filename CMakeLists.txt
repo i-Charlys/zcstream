@@ -25,20 +25,87 @@ set(ZCRUDP_DIR "" CACHE PATH "Path to zcrudp repository (optional; auto-detected
 set(ZCVID_DIR "" CACHE PATH "Path to zcvid repository (optional; auto-detected or auto-fetched)")
 set(ZPSYNC_DIR "" CACHE PATH "Path to zpsync repository (optional; auto-detected or auto-fetched)")
 
-# Architecture-aware SIMD flags (never force -mavx2 on ARM64 / Apple Silicon / RISC-V)
+# Architecture-aware SIMD flags (never force -mavx2 on ARM64 / Apple Silicon / RISC-V / Intel Pentium without AVX2)
 set(ZC_SIMD "AUTO" CACHE STRING "AUTO|PORTABLE|AVX2|NEON|SCALAR")
 set_property(CACHE ZC_SIMD PROPERTY STRINGS AUTO PORTABLE AVX2 NEON SCALAR)
 set(ZC_SIMD_FLAGS "")
 string(TOUPPER "${ZC_SIMD}" _zc_simd_upper)
-if(NOT MSVC AND (_zc_simd_upper STREQUAL "AUTO" OR _zc_simd_upper STREQUAL "AVX2"))
+set(_zc_host_has_avx2 FALSE)
+if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/proc/cpuinfo")
+    file(STRINGS "/proc/cpuinfo" _zc_avx2_lines REGEX "^flags[ \t]*:.*[ \t]avx2([ \t]|$)")
+    if(_zc_avx2_lines)
+      set(_zc_host_has_avx2 TRUE)
+    endif()
+  elseif(APPLE)
+    execute_process(COMMAND sysctl -n hw.optional.avx2_0 OUTPUT_VARIABLE _zc_mac_avx2 OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_zc_mac_avx2 STREQUAL "1")
+      set(_zc_host_has_avx2 TRUE)
+    endif()
+  elseif(WIN32)
+    include(CheckCSourceRuns)
+    check_c_source_runs("
+      #include <intrin.h>
+      int main(void) {
+        int info[4] = {0};
+        __cpuid(info, 0);
+        if (info[0] < 7) return 1;
+        __cpuidex(info, 7, 0);
+        return (info[1] & (1 << 5)) ? 0 : 1;
+      }
+    " _zc_win_avx2)
+    if(_zc_win_avx2)
+      set(_zc_host_has_avx2 TRUE)
+    endif()
+  endif()
+endif()
+if(_zc_simd_upper STREQUAL "PORTABLE" OR _zc_simd_upper STREQUAL "SCALAR")
+  if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+    set(ZC_SIMD_FLAGS "-mno-avx2")
+  endif()
+elseif(_zc_simd_upper STREQUAL "AVX2")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    if(MSVC)
+      set(ZC_SIMD_FLAGS "/arch:AVX2")
+    else()
+      set(ZC_SIMD_FLAGS "-mavx2")
+    endif()
+  endif()
+elseif(_zc_simd_upper STREQUAL "AUTO")
+  if(NOT MSVC AND _zc_host_has_avx2)
     set(ZC_SIMD_FLAGS "-mavx2")
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    message(STATUS "zcstream: host CPU lacks AVX2 (or cross-compiling) — building portable x86_64 (SSE2)")
   endif()
 endif()
 
 if(NOT WIN32)
   find_package(Threads REQUIRED)
 endif()
+
+# Optional Linux Wayland desktop capture via XDG Desktop Portal (D-Bus) + PipeWire
+set(ZC_PW_FOUND FALSE)
+if(UNIX AND NOT APPLE AND NOT WIN32)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(ZC_PW QUIET libpipewire-0.3 dbus-1)
+    if(ZC_PW_FOUND)
+      message(STATUS "zcstream: Wayland PipeWire/Portal screen capture enabled (libpipewire-0.3 + dbus-1)")
+    else()
+      message(STATUS "zcstream: libpipewire-0.3/dbus-1 not found — Wayland PipeWire capture disabled (X11/synthetic remain)")
+    endif()
+  endif()
+endif()
+
+function(zc_attach_wayland_capture target)
+  target_sources(${target} PRIVATE src/wayland_portal_capture.c)
+  if(ZC_PW_FOUND)
+    target_compile_definitions(${target} PRIVATE ZC_HAVE_WAYLAND_PIPEWIRE=1)
+    target_include_directories(${target} PRIVATE ${ZC_PW_INCLUDE_DIRS})
+    target_link_directories(${target} PRIVATE ${ZC_PW_LIBRARY_DIRS})
+    target_link_libraries(${target} PRIVATE ${ZC_PW_LIBRARIES})
+  endif()
+endfunction()
 
 function(zc_resolve_repo OUT_VAR REPO_NAME CHECK_REL GIT_URL GIT_TAG)
   set(_candidates "")
@@ -294,6 +361,7 @@ else()
   target_compile_options(test_portable_pipeline PRIVATE -O2 -UNDEBUG -Wall -Wextra)
 endif()
 add_test(NAME test_portable_pipeline COMMAND test_portable_pipeline)
+zc_attach_wayland_capture(test_portable_pipeline)
 
 # Integrated zcmath verification & benchmark (Problem #2 arena + Brualdi-Lyapunov + U_G)
 add_executable(test_zcmath_integration
@@ -364,6 +432,7 @@ else()
   target_compile_options(test_zcstream_hahn_weil PRIVATE -O2 -UNDEBUG -Wall -Wextra)
 endif()
 add_test(NAME test_zcstream_hahn_weil COMMAND test_zcstream_hahn_weil)
+zc_attach_wayland_capture(test_zcstream_hahn_weil)
 
 # Peripheral I/O unit test (wire packets, scancodes, ADPCM, SPSC ring, enumeration)
 add_executable(test_periph
@@ -430,6 +499,7 @@ else()
   target_compile_options(test_hardware_agnostic PRIVATE -O2 -UNDEBUG -Wall -Wextra ${ZC_SIMD_FLAGS})
 endif()
 add_test(NAME test_hardware_agnostic COMMAND test_hardware_agnostic)
+zc_attach_wayland_capture(test_hardware_agnostic)
 
 # Problem #7 certified zero-copy validator fuzz & round-trip test
 add_executable(test_pkt_validators
@@ -750,6 +820,7 @@ else()
     target_compile_options(zcrudp_zcvid_bench PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter ${ZC_SIMD_FLAGS})
   endif()
   list(APPEND ZCSTREAM_INSTALL_TARGETS zcrudp_zcvid_bench)
+  zc_attach_wayland_capture(zcrudp_zcvid_bench)
 
   add_executable(zcrudp_stream
     src/stream_live.c
@@ -775,6 +846,7 @@ else()
     target_compile_options(zcrudp_stream PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter ${ZC_SIMD_FLAGS})
   endif()
   list(APPEND ZCSTREAM_INSTALL_TARGETS zcrudp_stream)
+  zc_attach_wayland_capture(zcrudp_stream)
 endif()
 
 install(TARGETS ${ZCSTREAM_INSTALL_TARGETS} RUNTIME DESTINATION .)

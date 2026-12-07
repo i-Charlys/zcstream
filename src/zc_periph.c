@@ -650,6 +650,19 @@ typedef int (*pfn_pa_simple_write_t)(zc_pa_simple_t *, const void *, size_t, int
 typedef int (*pfn_pa_simple_read_t)(zc_pa_simple_t *, void *, size_t, int *);
 typedef int (*pfn_pa_simple_drain_t)(zc_pa_simple_t *, int *);
 
+static void *zc_xrandr_lib(void) {
+  static void *cached = NULL;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    /* Keep Xrandr mapped for process lifetime: Xlib registers XESetCloseDisplay
+     * extension callbacks inside libXrandr that execute later in XCloseDisplay. */
+    cached = dlopen("libXrandr.so.2", RTLD_LAZY);
+    if (!cached) cached = dlopen("libXrandr.so", RTLD_LAZY);
+  }
+  return cached;
+}
+
 static void zc_dlsym_copy(void *lib, void *dst, size_t dst_sz, const char *name) {
   void *sym = dlsym(lib, name);
   if (sym) memcpy(dst, &sym, dst_sz);
@@ -971,8 +984,7 @@ zc_input_injector_t *zc_input_injector_create(uint32_t display_idx,
             inj->screen_h = p_dh(inj->dpy, scr);
             pfn_xroot_win_t p_root = NULL;
             zc_dlsym_copy(inj->x11_lib, &p_root, sizeof(p_root), "XRootWindow");
-            void *xrr = dlopen("libXrandr.so.2", RTLD_LAZY);
-            if (!xrr) xrr = dlopen("libXrandr.so", RTLD_LAZY);
+            void *xrr = zc_xrandr_lib();
             if (xrr && p_root) {
               pfn_xrr_get_res_t p_res = NULL;
               pfn_xrr_free_res_t p_fres = NULL;
@@ -1016,7 +1028,6 @@ zc_input_injector_t *zc_input_injector_create(uint32_t display_idx,
                 }
               }
             }
-            if (xrr) dlclose(xrr);
           } else {
             inj->p_XCloseDisplay(inj->dpy);
             inj->dpy = NULL;
@@ -1067,8 +1078,7 @@ void zc_input_injector_set_display(zc_input_injector_t *inj, uint32_t display_id
       inj->mon_y = 0;
       inj->screen_w = p_dw(inj->dpy, scr);
       inj->screen_h = p_dh(inj->dpy, scr);
-      void *xrr = dlopen("libXrandr.so.2", RTLD_LAZY);
-      if (!xrr) xrr = dlopen("libXrandr.so", RTLD_LAZY);
+      void *xrr = zc_xrandr_lib();
       if (xrr && p_root) {
         pfn_xrr_get_res_t p_res = NULL;
         pfn_xrr_free_res_t p_fres = NULL;
@@ -1112,7 +1122,6 @@ void zc_input_injector_set_display(zc_input_injector_t *inj, uint32_t display_id
           }
         }
       }
-      if (xrr) dlclose(xrr);
     }
   }
 #endif
@@ -3509,8 +3518,7 @@ void zc_periph_print_devices(FILE *out) {
       zc_x11_dpy_t *d = p_open(NULL);
       if (d) {
         int s = p_scr(d);
-        void *xrr = dlopen("libXrandr.so.2", RTLD_LAZY);
-        if (!xrr) xrr = dlopen("libXrandr.so", RTLD_LAZY);
+        void *xrr = zc_xrandr_lib();
         if (xrr && p_root) {
           pfn_xrr_get_res_t p_res = NULL;
           pfn_xrr_free_res_t p_fres = NULL;
@@ -3557,7 +3565,6 @@ void zc_periph_print_devices(FILE *out) {
               p_fres(res);
             }
           }
-          dlclose(xrr);
         }
         if (!printed_disp) {
           fprintf(out, "DISPLAY|0|X11 Screen %d|%dx%d|0,0\n", s, p_dw(d, s), p_dh(d, s));
