@@ -9,6 +9,7 @@
 #endif
 
 #include "wayland_portal_capture.h"
+#include <stddef.h>
 
 #ifdef ZC_HAVE_WAYLAND_PIPEWIRE
 

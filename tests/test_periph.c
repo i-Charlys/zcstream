@@ -861,6 +861,64 @@ static void test_unicode_pen_rumble_aec_clip2_file_mdns(void) {
   assert(strstr(out_txt, "codec=zcvid") != NULL);
 }
 
+static void test_pointer_settle_retransmit(void) {
+  zc_pointer_settle_t s;
+  zc_pointer_settle_init(&s);
+  uint64_t due = 0ULL;
+  int32_t x = 0, y = 0;
+
+  assert(!zc_pointer_settle_next_due_ms(&s, &due));
+  assert(!zc_pointer_settle_poll(&s, 100ULL, &x, &y));
+
+  /* Normal schedule: [9, 22, 48, 100, 185] ms */
+  static const uint64_t k_norm[5] = {9ULL, 22ULL, 48ULL, 100ULL, 185ULL};
+  zc_pointer_settle_on_move(&s, 1000, 2000, 1000ULL);
+  for (int i = 0; i < 5; ++i) {
+    assert(zc_pointer_settle_next_due_ms(&s, &due));
+    assert(due == 1000ULL + k_norm[i]);
+    assert(!zc_pointer_settle_poll(&s, 1000ULL + k_norm[i] - 1ULL, &x, &y));
+    assert(zc_pointer_settle_poll(&s, 1000ULL + k_norm[i], &x, &y));
+    assert(x == 1000 && y == 2000);
+  }
+  assert(!zc_pointer_settle_next_due_ms(&s, &due));
+  assert(!zc_pointer_settle_poll(&s, 2000ULL, &x, &y));
+
+  /* Large jump (delta > 1000): [4, 12, 28, 70, 160] ms */
+  static const uint64_t k_jump[5] = {4ULL, 12ULL, 28ULL, 70ULL, 160ULL};
+  zc_pointer_settle_on_move(&s, 2001, 2000, 3000ULL);
+  assert(s.is_jump);
+  for (int i = 0; i < 5; ++i) {
+    assert(zc_pointer_settle_next_due_ms(&s, &due));
+    assert(due == 3000ULL + k_jump[i]);
+    assert(!zc_pointer_settle_poll(&s, 3000ULL + k_jump[i] - 1ULL, &x, &y));
+    assert(zc_pointer_settle_poll(&s, 3000ULL + k_jump[i], &x, &y));
+    assert(x == 2001 && y == 2000);
+  }
+  assert(!zc_pointer_settle_next_due_ms(&s, &due));
+
+  /* New move resets schedule immediately; delta == 1000 is normal (not jump). */
+  zc_pointer_settle_on_move(&s, 3001, 2000, 4000ULL);
+  assert(!s.is_jump);
+  assert(zc_pointer_settle_next_due_ms(&s, &due) && due == 4009ULL);
+  zc_pointer_settle_on_move(&s, 3050, 2010, 4005ULL);
+  assert(zc_pointer_settle_next_due_ms(&s, &due) && due == 4014ULL);
+
+  /* Button event cancels pending settle immediately. */
+  zc_input_event_t bev;
+  memset(&bev, 0, sizeof(bev));
+  bev.kind = ZC_INPUT_MOUSE_BTN;
+  zc_pointer_settle_on_event(&s, &bev, 4006ULL);
+  assert(!zc_pointer_settle_next_due_ms(&s, &due));
+  assert(!zc_pointer_settle_poll(&s, 5000ULL, &x, &y));
+
+  /* Release-all event cancels pending settle immediately. */
+  zc_pointer_settle_on_move(&s, 3100, 2020, 5000ULL);
+  assert(zc_pointer_settle_next_due_ms(&s, &due));
+  zc_pointer_settle_on_release_all(&s);
+  assert(!zc_pointer_settle_next_due_ms(&s, &due));
+  assert(!zc_pointer_settle_poll(&s, 6000ULL, &x, &y));
+}
+
 int main(void) {
   test_input_wire_roundtrip();
   test_gamepad_wire_roundtrip();
@@ -874,9 +932,10 @@ int main(void) {
   test_input_injector_dry_run_and_destroy_cleanup();
   test_input_new_kinds_validator_compat();
   test_unicode_pen_rumble_aec_clip2_file_mdns();
+  test_pointer_settle_retransmit();
 #if defined(_WIN32) && defined(ZC_TEST_HAVE_WIN32_PIPELINE)
   test_win32_wndproc_synthetic_sequence();
 #endif
-  printf("test_periph passed (wire + scancodes + clipboard + ADPCM + SPSC ring + enumeration + key_tracker + input_ring + injector dry_run + validator compat + win32 synthetic wndproc).\n");
+  printf("test_periph passed (wire + scancodes + clipboard + ADPCM + SPSC ring + enumeration + key_tracker + input_ring + injector dry_run + validator compat + pointer settle + win32 synthetic wndproc).\n");
   return 0;
 }

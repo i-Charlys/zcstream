@@ -28,8 +28,10 @@
 
 #include "gpu_pipeline_win32.h"
 #include "zcrudp_video_bridge.h"
+#include "zc_diag.h"
 #include "zc_math_link_ctrl.h"
 #include "zc_pkt_zcv_validator.h"
+#include "zc_transfer_pacer.h"
 #include "zpsync.h"
 
 #include <stdarg.h>
@@ -297,6 +299,7 @@ static void print_usage(const char *exe) {
   printf("Usage: %s --role <sender|receiver> [options]\n"
          "  --role <sender|receiver>  Required role\n"
          "  --list-devices            Print detected monitors, audio devices, gamepads and exit\n"
+         "  --status                  Print redacted diagnostic status snapshot and exit\n"
          "  --codec <nvenc|h264|hevc|zcvid|pyrowave> Video codec (default: zcvid)\n"
          "  --host <IPv4|auto>        Sender target IP or 'auto' standby; optional target IP on receiver\n"
          "  --port <port>             UDP port (default: 9900)\n"
@@ -758,6 +761,23 @@ static void zc_stream_send_clipboard(zp_crypto_guard_t *g, zc_sock_t sock,
   }
 }
 
+static zc_transfer_pacer_t g_file_pacer = {0};
+
+static void zc_stream_file_pace_chunk(size_t pkt_len) {
+  if (pkt_len == 0U || g_file_pacer.rate_bytes_per_sec == 0ULL) return;
+  uint64_t wait_ns = zc_transfer_pacer_reserve_ns(&g_file_pacer, pkt_len, qpc_now_us() * 1000ULL);
+  while (wait_ns > 0ULL && stream_keep_running()) {
+    uint64_t slice_ns = zc_transfer_pacer_abort_slice_ns(wait_ns);
+#ifdef _WIN32
+    DWORD ms = (DWORD)((slice_ns + 999999ULL) / 1000000ULL);
+    Sleep(ms > 0U ? ms : 1U);
+#else
+    zc_sleep_us((slice_ns + 999ULL) / 1000ULL);
+#endif
+    wait_ns = (wait_ns > slice_ns) ? (wait_ns - slice_ns) : 0ULL;
+  }
+}
+
 static int zc_stream_send_file(zp_crypto_guard_t *g, zc_sock_t sock, bool connected,
                                const struct sockaddr_in *dst, uint32_t transfer_id,
                                const char *path) {
@@ -786,10 +806,13 @@ static int zc_stream_send_file(zp_crypto_guard_t *g, zc_sock_t sock, bool connec
   int p0 = zc_file_pack_chunk(transfer_id, total_bytes, 0U, total_chunks,
                               (const uint8_t *)clean_name,
                               (uint16_t)strlen(clean_name), pkt, sizeof(pkt));
-  if (p0 > 0) (void)zp_send_pkt(g, sock, connected, dst, pkt, (size_t)p0);
+  if (p0 > 0) {
+    zc_stream_file_pace_chunk((size_t)p0);
+    (void)zp_send_pkt(g, sock, connected, dst, pkt, (size_t)p0);
+  }
 
   uint8_t buf[ZC_FILE_CHUNK_MAX_PAYLOAD];
-  for (uint32_t di = 0U; di < n_data; ++di) {
+  for (uint32_t di = 0U; di < n_data && stream_keep_running(); ++di) {
     size_t want = ZC_FILE_CHUNK_MAX_PAYLOAD;
     size_t off = (size_t)di * ZC_FILE_CHUNK_MAX_PAYLOAD;
     if (total_bytes == 0U) want = 0U;
@@ -797,8 +820,11 @@ static int zc_stream_send_file(zp_crypto_guard_t *g, zc_sock_t sock, bool connec
     size_t got = (want > 0U) ? fread(buf, 1U, want, fp) : 0U;
     int pn = zc_file_pack_chunk(transfer_id, total_bytes, (uint16_t)(1U + di),
                                 total_chunks, buf, (uint16_t)got, pkt, sizeof(pkt));
-    if (pn > 0) (void)zp_send_pkt(g, sock, connected, dst, pkt, (size_t)pn);
-    if ((di & 15U) == 15U) {
+    if (pn > 0) {
+      zc_stream_file_pace_chunk((size_t)pn);
+      (void)zp_send_pkt(g, sock, connected, dst, pkt, (size_t)pn);
+    }
+    if (g_file_pacer.rate_bytes_per_sec == 0ULL && (di & 15U) == 15U) {
 #ifdef _WIN32
       Sleep(1);
 #else
@@ -3185,6 +3211,7 @@ int main(int argc, char **argv) {
   periph.guest_input = true;
   periph.mdns_enabled = true;
   bool list_devices = false;
+  bool show_status = false;
 
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -3192,6 +3219,8 @@ int main(int argc, char **argv) {
       return 0;
     } else if (strcmp(argv[i], "--list-devices") == 0) {
       list_devices = true;
+    } else if (strcmp(argv[i], "--status") == 0) {
+      show_status = true;
     } else if (strcmp(argv[i], "--display") == 0 && i + 1 < argc) {
       int d = atoi(argv[++i]);
       periph.display_idx = (d > 0) ? (uint32_t)d : 0U;
@@ -3374,6 +3403,33 @@ int main(int argc, char **argv) {
 
   if (list_devices) {
     zc_periph_print_devices(stdout);
+    return 0;
+  }
+
+  if (show_status) {
+    zc_diag_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+#ifdef _WIN32
+    snap.backends = "zcvid,h264,hevc,nvenc";
+    snap.display_backend = "dxgi";
+    snap.audio_backend = "wasapi-adpcm";
+#else
+    snap.backends = "zcvid";
+#  ifdef ZC_HAVE_WAYLAND_PIPEWIRE
+    snap.display_backend = "wayland-pipewire/x11";
+#  else
+    snap.display_backend = "x11/synthetic";
+#  endif
+    snap.audio_backend = "pulse-adpcm";
+#endif
+    snap.session_active = false;
+    snap.session_codec = zc_codec_name_str(codec);
+    snap.width = width;
+    snap.height = height;
+    snap.fps = fps;
+    char buf[1024];
+    (void)zc_diag_format_snapshot(&snap, buf, sizeof(buf));
+    fputs(buf, stdout);
     return 0;
   }
 

@@ -404,6 +404,123 @@ static inline bool zc_input_ring_pop(zc_input_ring_t *r, zc_input_event_t *out_e
 }
 
 /* =========================================================================
+ * Lossy-Link Pointer Settle Retransmission State Machine (zero-malloc C11)
+ * ========================================================================= */
+
+#define ZC_POINTER_SETTLE_STEPS 5U
+#define ZC_POINTER_SETTLE_JUMP_THRESHOLD 1000
+
+typedef struct {
+  bool active;
+  bool has_last;
+  bool is_jump;
+  uint8_t step;
+  int32_t x;
+  int32_t y;
+  int32_t last_x;
+  int32_t last_y;
+  uint64_t last_move_ms;
+  uint64_t next_due_ms;
+} zc_pointer_settle_t;
+
+static inline uint64_t zc_pointer_settle_delay_ms_(bool is_jump, uint8_t step) {
+  static const uint16_t k_normal_ms[ZC_POINTER_SETTLE_STEPS] = {9U, 22U, 48U, 100U, 185U};
+  static const uint16_t k_jump_ms[ZC_POINTER_SETTLE_STEPS]   = {4U, 12U, 28U, 70U,  160U};
+  if (step >= ZC_POINTER_SETTLE_STEPS) return 0ULL;
+  return (uint64_t)(is_jump ? k_jump_ms[step] : k_normal_ms[step]);
+}
+
+static inline void zc_pointer_settle_init(zc_pointer_settle_t *s) {
+  if (!s) return;
+  memset(s, 0, sizeof(*s));
+}
+
+static inline void zc_pointer_settle_cancel(zc_pointer_settle_t *s) {
+  if (!s) return;
+  s->active = false;
+  s->step = 0U;
+  s->next_due_ms = 0ULL;
+}
+
+static inline void zc_pointer_settle_on_move(zc_pointer_settle_t *s,
+                                             int32_t x, int32_t y,
+                                             uint64_t now_ms) {
+  if (!s) return;
+  bool is_jump = false;
+  if (s->has_last) {
+    int64_t dx = (int64_t)x - (int64_t)s->last_x;
+    int64_t dy = (int64_t)y - (int64_t)s->last_y;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    if (dx > (int64_t)ZC_POINTER_SETTLE_JUMP_THRESHOLD ||
+        dy > (int64_t)ZC_POINTER_SETTLE_JUMP_THRESHOLD) {
+      is_jump = true;
+    }
+  }
+  s->last_x = x;
+  s->last_y = y;
+  s->has_last = true;
+  s->x = x;
+  s->y = y;
+  s->is_jump = is_jump;
+  s->step = 0U;
+  s->last_move_ms = now_ms;
+  s->next_due_ms = now_ms + zc_pointer_settle_delay_ms_(is_jump, 0U);
+  s->active = true;
+}
+
+static inline void zc_pointer_settle_on_button(zc_pointer_settle_t *s) {
+  zc_pointer_settle_cancel(s);
+}
+
+static inline void zc_pointer_settle_on_release_all(zc_pointer_settle_t *s) {
+  zc_pointer_settle_cancel(s);
+}
+
+static inline void zc_pointer_settle_on_event(zc_pointer_settle_t *s,
+                                              const zc_input_event_t *ev,
+                                              uint64_t now_ms) {
+  if (!s || !ev) return;
+  switch (ev->kind) {
+    case ZC_INPUT_MOUSE_ABS:
+      zc_pointer_settle_on_move(s, ev->x, ev->y, now_ms);
+      break;
+    case ZC_INPUT_MOUSE_BTN:
+      zc_pointer_settle_on_button(s);
+      break;
+    case ZC_INPUT_RELEASE_ALL:
+      zc_pointer_settle_on_release_all(s);
+      break;
+    default:
+      break;
+  }
+}
+
+static inline bool zc_pointer_settle_next_due_ms(const zc_pointer_settle_t *s,
+                                                 uint64_t *out_due_ms) {
+  if (!s || !s->active) return false;
+  if (out_due_ms) *out_due_ms = s->next_due_ms;
+  return true;
+}
+
+static inline bool zc_pointer_settle_poll(zc_pointer_settle_t *s,
+                                          uint64_t now_ms,
+                                          int32_t *out_x,
+                                          int32_t *out_y) {
+  if (!s || !s->active || now_ms < s->next_due_ms) return false;
+  if (out_x) *out_x = s->x;
+  if (out_y) *out_y = s->y;
+  s->step++;
+  if (s->step >= ZC_POINTER_SETTLE_STEPS) {
+    s->active = false;
+    s->next_due_ms = 0ULL;
+  } else {
+    s->next_due_ms = s->last_move_ms + zc_pointer_settle_delay_ms_(s->is_jump, s->step);
+  }
+  return true;
+}
+
+/* =========================================================================
  * Audio Codec (IMA-ADPCM 48 kHz 16-bit) & Lock-Free SPSC PCM Ring Buffer
  * ========================================================================= */
 

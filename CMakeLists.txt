@@ -456,6 +456,49 @@ else()
 endif()
 add_test(NAME test_periph COMMAND test_periph)
 
+# Congestion-coupled file-transfer AIMD token-bucket pacer unit test
+add_executable(test_transfer_pacer tests/test_transfer_pacer.c)
+target_include_directories(test_transfer_pacer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+  target_compile_options(test_transfer_pacer PRIVATE /O2 /W4 /WX /UNDEBUG)
+else()
+  target_compile_options(test_transfer_pacer PRIVATE -O2 -std=c11 -UNDEBUG -Wall -Wextra -Werror)
+endif()
+add_test(NAME test_transfer_pacer COMMAND test_transfer_pacer)
+
+# Codec level-limit capture-fit helper unit test
+add_executable(test_capture_fit tests/test_capture_fit.c)
+target_include_directories(test_capture_fit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(NOT WIN32)
+  target_link_libraries(test_capture_fit PRIVATE m)
+endif()
+if(MSVC)
+  target_compile_options(test_capture_fit PRIVATE /O2 /W4 /WX /UNDEBUG)
+else()
+  target_compile_options(test_capture_fit PRIVATE -O2 -std=c11 -UNDEBUG -Wall -Wextra -Werror)
+endif()
+add_test(NAME test_capture_fit COMMAND test_capture_fit)
+
+# Redacted diagnostic snapshot formatter unit test
+add_executable(test_diag tests/test_diag.c)
+target_include_directories(test_diag PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+  target_compile_options(test_diag PRIVATE /O2 /W4 /WX /UNDEBUG)
+else()
+  target_compile_options(test_diag PRIVATE -O2 -std=c11 -UNDEBUG -Wall -Wextra -Werror)
+endif()
+add_test(NAME test_diag COMMAND test_diag)
+
+add_executable(test_reconnect tests/test_reconnect.c)
+target_include_directories(test_reconnect PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+  target_compile_options(test_reconnect PRIVATE /O2 /W4 /WX /UNDEBUG)
+else()
+  target_compile_options(test_reconnect PRIVATE -O2 -std=c11 -UNDEBUG -Wall -Wextra -Werror)
+endif()
+add_test(NAME test_reconnect COMMAND test_reconnect)
+
+
 # Parsec/Moonlight missing-feature feasibility probe (strictly non-destructive, exits 0)
 add_executable(test_periph_feasibility_probe
   tests/test_periph_feasibility_probe.c
